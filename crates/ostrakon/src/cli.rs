@@ -227,6 +227,28 @@ pub enum Cmd {
     },
     /// Interactive terminal UI.
     Tui,
+    /// Stage a `note.erratum` about records already sealed in a bundle.
+    #[command(hide = true)]
+    Erratum {
+        /// Affected bundle id.
+        #[arg(long)]
+        bundle: String,
+        /// Short identifier, unique per bundle.
+        #[arg(long)]
+        slug: String,
+        /// Affected record type.
+        #[arg(long = "type")]
+        record_type: String,
+        /// Affected representation.
+        #[arg(long, default_value = "full")]
+        representation: String,
+        /// Affected envelope paths (repeatable).
+        #[arg(long = "field")]
+        fields: Vec<String>,
+        /// What is wrong.
+        #[arg(long)]
+        description: String,
+    },
 }
 
 /// Entry point.
@@ -319,6 +341,25 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     match cmd {
         Cmd::Login | Cmd::Logout => {},
         Cmd::Probe => with_client(&ws, &net, |c| probe(c))?,
+        Cmd::Erratum {
+            bundle,
+            slug,
+            record_type,
+            representation,
+            fields,
+            description,
+        } => {
+            engine::errata::record(
+                &ws,
+                &bundle,
+                &slug,
+                &record_type,
+                &representation,
+                fields,
+                &description,
+            )?;
+            println!("erratum staged; it is sealed with the next commit");
+        },
         Cmd::LiveTestSeed { channel, yes } => {
             if !yes {
                 println!(

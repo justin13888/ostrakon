@@ -3,6 +3,7 @@
 pub mod commit;
 pub mod delete;
 pub mod discover;
+pub mod errata;
 pub mod export;
 pub mod fetch;
 pub mod live;
