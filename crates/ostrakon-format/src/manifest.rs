@@ -16,6 +16,7 @@ pub struct RepoDescriptor {
     /// Repository ULID.
     pub repo_id: String,
     /// Creation time.
+    #[serde(with = "crate::envelope::fixed_ts")]
     pub created_at: Timestamp,
 }
 
@@ -60,8 +61,10 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_sha256: Option<String>,
     /// When writing started.
+    #[serde(with = "crate::envelope::fixed_ts")]
     pub created_at: Timestamp,
     /// When the bundle was sealed.
+    #[serde(with = "crate::envelope::fixed_ts")]
     pub sealed_at: Timestamp,
     /// Writing tool.
     pub tool: ToolInfo,

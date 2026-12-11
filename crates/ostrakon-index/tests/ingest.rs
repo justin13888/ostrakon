@@ -169,3 +169,26 @@ fn identical_events_are_all_kept() -> R {
     assert!(!ix.ingest(&intent(2)?, true, Some("B"))?.new);
     Ok(())
 }
+
+/// Dedup is per observing account: account B seeing exactly what A saw is
+/// still B's observation and must be recorded.
+#[test]
+fn same_data_from_another_account_is_recorded() -> R {
+    let ix = Index::in_memory()?;
+    let data = json!({"id": "1", "name": "same"});
+    let by = |account: &str, at| -> Result<Envelope, Box<dyn std::error::Error>> {
+        Ok(Envelope::from_value(
+            &DiscordNormalizer,
+            "discord.guild",
+            "discord:guild:1",
+            Timestamp::from_second(at)?,
+            json!({"representation": "full", "account": account}),
+            &data,
+        )?)
+    };
+    assert!(ix.ingest(&by("100", 1)?, false, None)?.new);
+    assert!(!ix.ingest(&by("100", 2)?, false, None)?.new);
+    assert!(ix.ingest(&by("200", 3)?, false, None)?.new);
+    assert!(!ix.ingest(&by("200", 4)?, false, None)?.new);
+    Ok(())
+}

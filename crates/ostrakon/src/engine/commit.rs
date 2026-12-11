@@ -129,7 +129,6 @@ pub fn commit_scoped(
                 ));
                 return Ok(());
             }
-            w.add_blob_ref(b.sha256);
         }
         if env.record_type == "discord.message" {
             out.messages += 1;
@@ -163,6 +162,13 @@ pub fn commit_scoped(
 /// duplicate records across journals are harmless (identity dedup).
 pub fn compact_staging(ws: &Workspace) -> anyhow::Result<()> {
     let old = list_journals(&ws.repo.staging_dir())?;
+    // The index only holds what this build understands: never replace a
+    // journal holding anything else.
+    for p in &old {
+        if !ostrakon_format::repo::journal_fully_readable(p)? {
+            return Ok(());
+        }
+    }
     let mut j = Journal::create(&ws.repo.staging_dir())?;
     let mut n = 0u64;
     ws.index.for_each_unsealed(|r| {

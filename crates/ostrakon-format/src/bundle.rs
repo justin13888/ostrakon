@@ -92,20 +92,32 @@ impl BundleWriter {
         self.count
     }
 
-    /// Append a record.
+    /// Append a record. A `blob.fetched` record adds its `data.sha256` to
+    /// the manifest's `blob_refs`, so the list always matches the records.
     pub fn write(&mut self, env: &Envelope) -> Result<()> {
+        let blob = if env.record_type == BLOB_FETCHED {
+            let v: serde_json::Value = env.data_as()?;
+            let sha = v
+                .get("sha256")
+                .and_then(|s| s.as_str())
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| {
+                    Error::Invalid(format!("{BLOB_FETCHED} {} without a valid sha256", env.key))
+                })?;
+            Some(sha.to_ascii_lowercase())
+        } else {
+            None
+        };
         let seg = self
             .seg
             .as_mut()
             .ok_or_else(|| Error::Invalid("bundle already finished".into()))?;
         seg.write(env)?;
         self.count += 1;
+        if let Some(sha) = blob {
+            self.blob_refs.insert(sha);
+        }
         Ok(())
-    }
-
-    /// Declare that a record in this bundle references blob `sha256`.
-    pub fn add_blob_ref(&mut self, sha256: impl Into<String>) {
-        self.blob_refs.insert(sha256.into());
     }
 
     /// Discard the bundle.
@@ -192,6 +204,33 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     f.write_all(bytes).map_err(|e| Error::io(path, e))?;
     f.sync_all().map_err(|e| Error::io(path, e))
 }
+
+/// `create_dir_all`, then fsync the parent of every directory it created, so
+/// a crash cannot lose a new directory entry (and everything under it).
+pub(crate) fn create_dir_durable(dir: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut p = Some(dir);
+    while let Some(d) = p {
+        if d.exists() {
+            break;
+        }
+        missing.push(d);
+        p = d.parent();
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+    for d in missing.iter().rev() {
+        if let Some(parent) = d.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_dir(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Record type whose `data.sha256` names a blob (FORMAT.md §5.1).
+pub const BLOB_FETCHED: &str = "blob.fetched";
 
 /// fsync a directory so entries created or renamed inside it are durable.
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
@@ -323,13 +362,33 @@ impl Bundle {
             },
             Err(e) => rep.problems.push(format!("SHA256SUMS: {e}")),
         }
+        let mut fetched = std::collections::BTreeSet::new();
         for seg in &self.manifest.segments {
             let mut n = 0u64;
-            match read_segment(&self.dir.join(&seg.path)) {
+            let path = self.dir.join(&seg.path);
+            match fs::metadata(&path) {
+                Ok(m) if m.len() == seg.bytes => {},
+                Ok(m) => rep.problems.push(format!(
+                    "{}: {} bytes, manifest says {}",
+                    seg.path,
+                    m.len(),
+                    seg.bytes
+                )),
+                Err(e) => rep.problems.push(Error::io(&path, e).to_string()),
+            }
+            match read_segment(&path) {
                 Ok(it) => {
                     for r in it {
-                        match r.and_then(|env| env.verify_raw()) {
-                            Ok(()) => n += 1,
+                        match r.and_then(|env| env.verify_raw().map(|()| env)) {
+                            Ok(env) => {
+                                n += 1;
+                                if env.record_type == BLOB_FETCHED
+                                    && let Ok(v) = env.data_as::<serde_json::Value>()
+                                    && let Some(sha) = v.get("sha256").and_then(|s| s.as_str())
+                                {
+                                    fetched.insert(sha.to_owned());
+                                }
+                            },
                             Err(e) => rep.problems.push(e.to_string()),
                         }
                     }
@@ -349,6 +408,15 @@ impl Bundle {
             rep.problems.push(format!(
                 "manifest record_count {} != sum of segments {total}",
                 self.manifest.record_count
+            ));
+        }
+        let refs: std::collections::BTreeSet<String> =
+            self.manifest.blob_refs.iter().cloned().collect();
+        if refs != fetched {
+            rep.problems.push(format!(
+                "blob_refs ({}) differ from the blob.fetched records in this bundle ({})",
+                refs.len(),
+                fetched.len()
             ));
         }
         for sha in &self.manifest.blob_refs {

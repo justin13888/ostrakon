@@ -53,7 +53,7 @@ impl Repo {
     /// Create a new repository at `root` (which must not already be one).
     pub fn init(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref();
-        fs::create_dir_all(root).map_err(|e| Error::io(root, e))?;
+        crate::bundle::create_dir_durable(root)?;
         let rp = root.join("REPO.json");
         if rp.exists() {
             return Err(Error::Invalid(format!("{} already exists", rp.display())));
@@ -94,7 +94,7 @@ impl Repo {
             .map_err(|_| Error::Locked(lock_path.clone()))?;
         for d in ["bundles", "staging"] {
             let p = root.join(d);
-            fs::create_dir_all(&p).map_err(|e| Error::io(&p, e))?;
+            crate::bundle::create_dir_durable(&p)?;
         }
         // Write-once copy of the spec this tool implements; never overwrite
         // (an older tool must not replace a newer document).
@@ -161,7 +161,7 @@ impl Repo {
     }
 
     /// Supported sealed bundles (ordered), plus descriptions of bundles that
-    /// were skipped because their format version is unknown to this reader.
+    /// were skipped: unknown format version, or damaged/unreadable.
     pub fn bundle_scan(&self) -> Result<(Vec<Bundle>, Vec<String>)> {
         let dir = self.bundles_dir();
         let mut out = Vec::new();
@@ -172,10 +172,12 @@ impl Repo {
             if name.starts_with('.') || !e.path().join("SHA256SUMS").is_file() {
                 continue;
             }
+            // A bundle this reader cannot use (unknown version, or damaged)
+            // is skipped and reported, never fatal for the rest of the archive.
             match Bundle::open(e.path()) {
                 Ok(b) => out.push(b),
-                Err(Error::UnsupportedVersion(v)) => skipped.push(v),
-                Err(e) => return Err(e),
+                Err(Error::UnsupportedVersion(v)) => skipped.push(format!("{name}: {v}")),
+                Err(e) => skipped.push(format!("{name}: unreadable: {e}")),
             }
         }
         out.sort_by(|a, b| {
@@ -291,7 +293,9 @@ impl Drop for Journal {
 
 /// Stream a journal's records. A malformed *final* line (a write cut short
 /// by a crash) ends the stream silently; a malformed line anywhere else is
-/// an error, after which the stream ends (never repeats).
+/// an error, after which the stream ends (never repeats). A well-formed
+/// record this reader does not understand yields
+/// [`Error::UnsupportedVersion`] and the stream continues.
 pub fn journal_records(path: &Path) -> Result<impl Iterator<Item = Result<Envelope>> + use<>> {
     let f = File::open(path).map_err(|e| Error::io(path, e))?;
     let mut lines = BufReader::new(f).lines().enumerate().peekable();
@@ -315,6 +319,8 @@ pub fn journal_records(path: &Path) -> Result<impl Iterator<Item = Result<Envelo
             }
             return match Envelope::from_line(&line) {
                 Ok(env) => Some(Ok(env)),
+                // Well-formed but not understood: report, keep reading.
+                Err(e @ Error::UnsupportedVersion(_)) => Some(Err(e)),
                 Err(_) if lines.peek().is_none() => {
                     done = true;
                     None
@@ -330,6 +336,13 @@ pub fn journal_records(path: &Path) -> Result<impl Iterator<Item = Result<Envelo
             };
         }
     }))
+}
+
+/// True if every record of the journal can be read and written back
+/// unchanged (a crash-truncated final line is fine). Staging must never be
+/// rewritten from the index unless this holds for every old journal.
+pub fn journal_fully_readable(path: &Path) -> Result<bool> {
+    Ok(journal_records(path)?.all(|r| r.is_ok()))
 }
 
 /// Read a whole journal into memory (small journals / tests).

@@ -48,7 +48,9 @@ struct Absent {
 
 /// `action.*` and `observation.*` records are events: each one is kept.
 fn is_event(record_type: &str) -> bool {
-    record_type.starts_with("action.") || record_type.starts_with("observation.")
+    record_type.starts_with("action.")
+        || record_type.starts_with("observation.")
+        || record_type.starts_with("note.")
 }
 
 /// `source.representation` (default `full`).
@@ -77,23 +79,30 @@ impl Index {
     ) -> Result<Ingested> {
         let observed = format_ts(env.observed_at);
         let rep = representation(env);
+        let account = env
+            .source
+            .get("account")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
         // 1. The very same observation again (e.g. staged copy of a sealed record).
         let same: Option<(i64, bool)> = self
             .conn
             .query_row(
-                "SELECT id, sealed FROM records WHERE type = ?1 AND key = ?2 AND fingerprint = ?3 AND observed_at = ?4",
-                params![env.record_type, env.key, env.fingerprint, observed],
+                "SELECT id, sealed FROM records WHERE type = ?1 AND key = ?2 AND fingerprint = ?3 AND observed_at = ?4 AND account = ?5",
+                params![env.record_type, env.key, env.fingerprint, observed, account],
                 |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
             )
             .optional()?;
         // 2. Unchanged since the previous observation of the same thing in the
-        //    same representation (FORMAT.md §5.2). Events are never collapsed.
+        //    same representation by the same account (FORMAT.md §5.2). Events
+        //    are never collapsed.
         let unchanged = if same.is_none() && !is_event(&env.record_type) {
             self.conn
                 .query_row(
-                    "SELECT id, sealed, fingerprint FROM records WHERE type = ?1 AND key = ?2 AND rep = ?3 AND observed_at <= ?4
+                    "SELECT id, sealed, fingerprint FROM records WHERE type = ?1 AND key = ?2 AND rep = ?3 AND account = ?5 AND observed_at <= ?4
                      ORDER BY observed_at DESC, id DESC LIMIT 1",
-                    params![env.record_type, env.key, rep, observed],
+                    params![env.record_type, env.key, rep, observed, account],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, String>(2)?)),
                 )
                 .optional()?
@@ -117,8 +126,8 @@ impl Index {
         }
         let line = env.to_line()?;
         self.conn.execute(
-            "INSERT INTO records (type, key, fingerprint, observed_at, rep, sealed, bundle_id, line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![env.record_type, env.key, env.fingerprint, observed, rep, i64::from(sealed), bundle_id, line],
+            "INSERT INTO records (type, key, fingerprint, observed_at, rep, sealed, bundle_id, line, account) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![env.record_type, env.key, env.fingerprint, observed, rep, i64::from(sealed), bundle_id, line, account],
         )?;
         let id = self.conn.last_insert_rowid();
         if let Some(g) = validate(&env.record_type, env.data.get()) {

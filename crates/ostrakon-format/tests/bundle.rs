@@ -47,6 +47,18 @@ fn env(i: usize) -> Result<Envelope> {
     )
 }
 
+/// A `blob.fetched` record for `sha256` (adds it to the bundle's blob_refs).
+fn fetched(sha256: &str) -> Result<Envelope> {
+    Envelope::from_value(
+        &Identity,
+        "blob.fetched",
+        format!("blob:{sha256}"),
+        Timestamp::now(),
+        json!({"route": "cdn"}),
+        &json!({"sha256": sha256}),
+    )
+}
+
 fn tmp() -> Result<tempfile::TempDir> {
     tempfile::tempdir().map_err(|e| Error::io("tmp", e))
 }
@@ -62,26 +74,30 @@ fn bundle_round_trip_multi_segment_and_verify() -> Result<()> {
     for e in &written {
         w.write(e)?;
     }
-    w.add_blob_ref(&blob.sha256);
+    w.write(&fetched(&blob.sha256)?)?;
     let bundle = w
         .seal(repo.blobs())?
         .ok_or_else(|| Error::Invalid("empty".into()))?;
     assert!(bundle.manifest.segments.len() > 1, "should roll segments");
     assert!(bundle.dir.join("FORMAT.md").is_file());
     assert!(bundle.manifest.spec_sha256.is_some());
-    assert_eq!(bundle.manifest.record_count, 10);
+    assert_eq!(bundle.manifest.record_count, 11);
+    assert_eq!(
+        bundle.manifest.blob_refs.iter().collect::<Vec<_>>(),
+        vec![&blob.sha256]
+    );
 
     let bundles = repo.bundles()?;
     assert_eq!(bundles.len(), 1);
     let read: Vec<Envelope> = bundles[0].records().collect::<Result<_>>()?;
-    assert_eq!(read.len(), 10);
+    assert_eq!(read.len(), 11);
     for (a, b) in written.iter().zip(&read) {
         assert_eq!(a.data.get(), b.data.get());
         assert_eq!(a.identity(), b.identity());
     }
     let rep = bundles[0].verify(repo.blobs(), true);
     assert!(rep.problems.is_empty(), "{:?}", rep.problems);
-    assert_eq!(rep.records, 10);
+    assert_eq!(rep.records, 11);
     Ok(())
 }
 
@@ -92,7 +108,7 @@ fn verify_detects_tampering_and_missing_blobs() -> Result<()> {
     let blob = repo.blobs().put_bytes(b"x")?;
     let mut w = repo.begin_bundle(meta())?;
     w.write(&env(1)?)?;
-    w.add_blob_ref(&blob.sha256);
+    w.write(&fetched(&blob.sha256)?)?;
     let b = w
         .seal(repo.blobs())?
         .ok_or_else(|| Error::Invalid("empty".into()))?;
@@ -225,5 +241,21 @@ fn newer_bundles_and_records_are_skipped_not_fatal() -> Result<()> {
     assert_eq!(items.len(), 2);
     assert!(matches!(items[0], Err(Error::UnsupportedVersion(_))));
     assert!(items[1].is_ok());
+    Ok(())
+}
+
+/// A record with an envelope field this reader does not know is skipped and
+/// reported, so resealing can never drop it; known records round-trip byte
+/// for byte.
+#[test]
+fn unknown_envelope_fields_are_never_dropped() -> Result<()> {
+    let line = env(1)?.to_line()?;
+    assert_eq!(Envelope::from_line(&line)?.to_line()?, line);
+    let extra = line.replacen(",\"fp_alg\":", ",\"future\":1,\"fp_alg\":", 1);
+    assert_ne!(extra, line);
+    assert!(matches!(
+        Envelope::from_line(&extra),
+        Err(Error::UnsupportedVersion(_))
+    ));
     Ok(())
 }

@@ -235,6 +235,15 @@ const MSG_JOINS: &str = "FROM messages m LEFT JOIN users u ON u.id = m.author_id
     LEFT JOIN liveness l ON l.message_id = m.id LEFT JOIN deletions d ON d.message_id = m.id";
 
 impl Index {
+    /// Ids of every bundle at least one indexed record came from.
+    pub fn known_bundle_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT bundle_id FROM records WHERE bundle_id IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Messages in `channels` with message-scoped media (anything but the
     /// author's avatar) that has not been downloaded.
     pub fn messages_missing_media(&self, channels: &[Snowflake]) -> Result<Vec<Snowflake>> {

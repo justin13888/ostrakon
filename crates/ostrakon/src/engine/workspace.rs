@@ -48,8 +48,35 @@ impl Workspace {
         };
         if rebuild {
             ws.reindex()?;
+        } else {
+            ws.ingest_unknown_bundles()?;
         }
         Ok(ws)
+    }
+
+    /// Ingest bundles the index has never seen: one published by a commit
+    /// that crashed before marking its records sealed, or one copied in from
+    /// another machine. Without this the next commit would seal the same
+    /// records again.
+    fn ingest_unknown_bundles(&mut self) -> anyhow::Result<()> {
+        let known = self.index.known_bundle_ids()?;
+        let (bundles, _) = self.repo.bundle_scan()?;
+        let new: Vec<_> = bundles
+            .into_iter()
+            .filter(|b| !known.contains(&b.manifest.bundle_id))
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        self.index.tx(|ix| {
+            for b in &new {
+                for env in b.records().flatten() {
+                    ix.ingest(&env, true, Some(&b.manifest.bundle_id))?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Another index connection to the same database (for worker threads).
@@ -80,10 +107,15 @@ impl Workspace {
                     let env = match env {
                         Ok(e) => e,
                         Err(ostrakon_format::Error::UnsupportedVersion(v)) => {
-                            rep.unsupported.push(v);
+                            rep.unsupported
+                                .push(format!("{}: {v}", b.manifest.bundle_id));
                             continue;
                         },
-                        Err(e) => return Err(e.into()),
+                        Err(e) => {
+                            rep.unsupported
+                                .push(format!("{}: unreadable record: {e}", b.manifest.bundle_id));
+                            continue;
+                        },
                     };
                     ix.ingest(&env, true, Some(&b.manifest.bundle_id))?;
                     rep.sealed += 1;
@@ -91,7 +123,15 @@ impl Workspace {
             }
             for j in &journals {
                 for env in journal_records(j)? {
-                    ix.ingest(&env?, false, None)?;
+                    let env = match env {
+                        Ok(e) => e,
+                        Err(e) => {
+                            rep.unsupported
+                                .push(format!("staging {}: {e}", j.display()));
+                            continue;
+                        },
+                    };
+                    ix.ingest(&env, false, None)?;
                     rep.staged += 1;
                 }
             }

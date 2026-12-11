@@ -13,12 +13,13 @@ CREATE TABLE IF NOT EXISTS records (
   fingerprint TEXT NOT NULL,
   observed_at TEXT NOT NULL,                -- fixed-width RFC 3339 (sorts as text)
   rep         TEXT NOT NULL DEFAULT 'full', -- source.representation
+  account     TEXT NOT NULL DEFAULT '',     -- source.account ('' = unknown)
   sealed      INTEGER NOT NULL DEFAULT 0,   -- 1 = in a sealed bundle
   bundle_id   TEXT,
   line        TEXT NOT NULL                 -- full envelope JSON
 );
 CREATE INDEX IF NOT EXISTS records_key ON records (key, observed_at);
-CREATE INDEX IF NOT EXISTS records_tkr ON records (type, key, rep, observed_at);
+CREATE INDEX IF NOT EXISTS records_tkr ON records (type, key, rep, account, observed_at);
 CREATE INDEX IF NOT EXISTS records_fp ON records (type, key, fingerprint);
 CREATE INDEX IF NOT EXISTS records_unsealed ON records (sealed) WHERE sealed = 0;
 

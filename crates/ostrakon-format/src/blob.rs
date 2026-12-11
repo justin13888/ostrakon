@@ -36,7 +36,7 @@ impl BlobStore {
     /// Open (and create) the store at `root` (the `blobs` directory).
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        fs::create_dir_all(root.join("sha256")).map_err(|e| Error::io(&root, e))?;
+        crate::bundle::create_dir_durable(&root.join("sha256"))?;
         Ok(Self { root })
     }
 
@@ -91,7 +91,7 @@ impl BlobStore {
             });
         }
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+            crate::bundle::create_dir_durable(parent)?;
         }
         fs::rename(&tmp_path, &dest).map_err(|e| Error::io(&dest, e))?;
         if let Some(parent) = dest.parent() {

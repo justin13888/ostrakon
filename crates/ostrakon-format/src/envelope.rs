@@ -131,7 +131,17 @@ impl Envelope {
         if v.v != ENVELOPE_VERSION {
             return Err(Error::UnsupportedVersion(format!("envelope v{}", v.v)));
         }
-        serde_json::from_str(line).map_err(|e| Error::json("envelope parse", e))
+        let env: Self = serde_json::from_str(line).map_err(|e| Error::json("envelope parse", e))?;
+        // Accept only lines this reader can write back byte for byte: an
+        // envelope field it does not know (added by a newer writer without a
+        // version bump, which FORMAT.md forbids) or any other difference is
+        // skipped and reported instead of being silently dropped on reseal.
+        if env.to_line()? != line.trim_end_matches(['\n', '\r']) {
+            return Err(Error::UnsupportedVersion(
+                "envelope v1 with fields or formatting this reader does not know".into(),
+            ));
+        }
+        Ok(env)
     }
 
     /// Check that `raw_sha256` matches the data bytes.
@@ -163,7 +173,7 @@ pub fn format_ts(t: Timestamp) -> String {
     t.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
 
-mod fixed_ts {
+pub(crate) mod fixed_ts {
     use jiff::Timestamp;
     use serde::Deserialize;
     use serde::Deserializer;

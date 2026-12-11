@@ -372,3 +372,42 @@ fn retry_media_fetches_what_is_missing() -> R {
     assert_eq!(n, 0);
     Ok(())
 }
+
+/// A commit that crashed after publishing its bundle but before marking the
+/// records sealed in the index: reopening the archive notices the bundle, and
+/// the next commit does not seal the same records again.
+#[test]
+fn crash_after_publish_does_not_duplicate_bundles() -> R {
+    let (_rt, server, _state) = start()?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("archive");
+    let mut ws = Workspace::open(&root)?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    let client = Client::new(cfg)?;
+    let q = Quiet;
+    engine::discover::discover(&ws, &client, &Default::default(), &q)?;
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &Default::default(), &q)?;
+    ws.index.set_mark(&[Snowflake(10)], Mark::Archive, true)?;
+    assert!(
+        engine::commit::commit(&mut ws, "first", &q)?
+            .bundle_id
+            .is_some()
+    );
+    // Simulate the crash: the index never learned the bundle was sealed.
+    ws.index
+        .conn()
+        .execute_batch("UPDATE records SET sealed = 0, bundle_id = NULL")?;
+    drop(ws);
+    let mut ws = Workspace::open(&root)?;
+    assert!(
+        ws.index
+            .message(Snowflake(10))?
+            .is_some_and(|m| m.sealed_any)
+    );
+    let again = engine::commit::commit(&mut ws, "after crash", &q)?;
+    assert_eq!(again.bundle_id, None, "nothing re-sealed");
+    assert_eq!(ws.repo.bundles()?.len(), 1);
+    Ok(())
+}
