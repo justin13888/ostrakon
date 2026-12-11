@@ -353,6 +353,30 @@ pub struct MessageView {
     /// Thread started from this message.
     #[serde(default)]
     pub thread: Option<ChannelView>,
+    /// Forwarded messages: Discord's copy of each, with its own media.
+    #[serde(default)]
+    pub message_snapshots: Option<Vec<SnapshotView>>,
+}
+
+/// A forwarded message's snapshot (`message_snapshots[]`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SnapshotView {
+    /// The forwarded content.
+    pub message: SnapshotMessageView,
+}
+
+/// The parts of a forwarded message that reference media.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SnapshotMessageView {
+    /// Attachments.
+    #[serde(default)]
+    pub attachments: Vec<AttachmentView>,
+    /// Embeds.
+    #[serde(default)]
+    pub embeds: Vec<EmbedView>,
+    /// Stickers.
+    #[serde(default)]
+    pub sticker_items: Option<Vec<StickerItemView>>,
 }
 
 impl MessageView {

@@ -1131,11 +1131,26 @@ pub struct MediaRef {
     pub size: Option<u64>,
 }
 
-/// Every piece of media a message references (attachments, Discord-hosted
-/// embed media, stickers, custom reaction emoji, author avatar).
+/// Every piece of media a message references, including inside forwarded
+/// messages: attachments, Discord-hosted embed media, stickers, custom
+/// reaction emoji and the author's avatar.
 pub fn media_refs(m: &MessageView) -> Vec<MediaRef> {
     let mut out = Vec::new();
-    for a in &m.attachments {
+    let snapshots = m.message_snapshots.as_deref().unwrap_or_default();
+    let attachments = m
+        .attachments
+        .iter()
+        .chain(snapshots.iter().flat_map(|s| &s.message.attachments));
+    let embeds = m
+        .embeds
+        .iter()
+        .chain(snapshots.iter().flat_map(|s| &s.message.embeds));
+    let stickers = m.sticker_items.iter().chain(
+        snapshots
+            .iter()
+            .flat_map(|s| s.message.sticker_items.iter().flatten()),
+    );
+    for a in attachments {
         out.push(MediaRef {
             url: a.url.clone(),
             role: BlobRole::Attachment,
@@ -1143,7 +1158,7 @@ pub fn media_refs(m: &MessageView) -> Vec<MediaRef> {
             size: Some(a.size),
         });
     }
-    for e in &m.embeds {
+    for e in embeds {
         for media in [&e.image, &e.thumbnail, &e.video].into_iter().flatten() {
             let u = media.proxy_url.clone().unwrap_or_else(|| media.url.clone());
             if url::Url::parse(&u)
@@ -1160,7 +1175,7 @@ pub fn media_refs(m: &MessageView) -> Vec<MediaRef> {
             }
         }
     }
-    for s in &m.sticker_items {
+    for s in stickers {
         let ext = match s.format_type {
             3 => "json",
             4 => "gif",
