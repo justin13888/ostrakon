@@ -11,9 +11,14 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/index");
     println!("cargo:rerun-if-env-changed=OSTRAKON_GIT_COMMIT");
+    // HEAD's file only names the branch; the reflog changes on every commit,
+    // checkout and reset, and the index on every staged change.
+    for f in ["HEAD", "logs/HEAD", "index"] {
+        if let Some(p) = git(&["rev-parse", "--path-format=absolute", "--git-path", f]) {
+            println!("cargo:rerun-if-changed={p}");
+        }
+    }
     if std::env::var_os("OSTRAKON_GIT_COMMIT").is_some() {
         return;
     }
