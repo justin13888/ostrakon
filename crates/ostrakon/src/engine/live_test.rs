@@ -8,12 +8,12 @@
 use ostrakon_discord::Snowflake;
 use ostrakon_discord::client::Class;
 use ostrakon_discord::client::Client;
+use ostrakon_discord::client::Method;
 use ostrakon_discord::client::Upload;
 use ostrakon_discord::model::view::ChannelView;
 use ostrakon_discord::model::view::MessageView;
 use ostrakon_discord::model::view::UserView;
 use ostrakon_discord::model::view::channel_type;
-use ostrakon_discord::client::Method;
 use serde_json::json;
 
 use super::Reporter;
@@ -30,7 +30,11 @@ pub struct SeedReport {
     pub messages: Vec<Snowflake>,
 }
 
-fn post(client: &Client, channel: Snowflake, body: &serde_json::Value) -> anyhow::Result<MessageView> {
+fn post(
+    client: &Client,
+    channel: Snowflake,
+    body: &serde_json::Value,
+) -> anyhow::Result<MessageView> {
     let r = client.api(
         Method::POST,
         &format!("/channels/{channel}/messages"),
@@ -44,7 +48,11 @@ fn post(client: &Client, channel: Snowflake, body: &serde_json::Value) -> anyhow
 /// Post the test set into `channel` (must be a DM or group DM).
 pub fn seed(client: &Client, channel: Snowflake, rep: &dyn Reporter) -> anyhow::Result<SeedReport> {
     let me: UserView = client.get_json("/users/@me", "/users/@me", Class::Read)?;
-    let ch: ChannelView = client.get_json(&format!("/channels/{channel}"), "/channels/{channel_id}", Class::Read)?;
+    let ch: ChannelView = client.get_json(
+        &format!("/channels/{channel}"),
+        "/channels/{channel_id}",
+        Class::Read,
+    )?;
     if !matches!(ch.kind, channel_type::DM | channel_type::GROUP_DM) {
         anyhow::bail!("refusing: test messages are only posted into DMs or group DMs");
     }
@@ -56,10 +64,17 @@ pub fn seed(client: &Client, channel: Snowflake, rep: &dyn Reporter) -> anyhow::
     let reply_to = recent.iter().find(|m| m.author.id != me.id).map(|m| m.id);
     let mut out = SeedReport::default();
 
-    let m1 = post(client, channel, &json!({"content": format!("{MARKER} 1: {NOTE}")}))?;
+    let m1 = post(
+        client,
+        channel,
+        &json!({"content": format!("{MARKER} 1: {NOTE}")}),
+    )?;
     client.api(
         Method::PUT,
-        &format!("/channels/{channel}/messages/{}/reactions/%F0%9F%91%8D/@me", m1.id),
+        &format!(
+            "/channels/{channel}/messages/{}/reactions/%F0%9F%91%8D/@me",
+            m1.id
+        ),
         "/channels/{channel_id}/messages/{message_id}/reactions/{emoji}/@me",
         Class::Write,
         None,
@@ -79,16 +94,22 @@ pub fn seed(client: &Client, channel: Snowflake, rep: &dyn Reporter) -> anyhow::
     rep.log(format!("posted {} (then edited)", m2.id));
 
     for (n, upload) in [
-        (3, Upload {
-            filename: "ostrakon-test.png".into(),
-            content_type: "image/png".into(),
-            bytes: include_bytes!("../../assets/live-test.png").to_vec(),
-        }),
-        (4, Upload {
-            filename: "ostrakon-test.txt".into(),
-            content_type: "text/plain".into(),
-            bytes: format!("{MARKER} attachment\n").into_bytes(),
-        }),
+        (
+            3,
+            Upload {
+                filename: "ostrakon-test.png".into(),
+                content_type: "image/png".into(),
+                bytes: include_bytes!("../../assets/live-test.png").to_vec(),
+            },
+        ),
+        (
+            4,
+            Upload {
+                filename: "ostrakon-test.txt".into(),
+                content_type: "text/plain".into(),
+                bytes: format!("{MARKER} attachment\n").into_bytes(),
+            },
+        ),
     ] {
         let r = client.api_multipart(
             &format!("/channels/{channel}/messages"),

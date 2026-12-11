@@ -399,7 +399,13 @@ impl Client {
         class: Class,
         body: Option<&serde_json::Value>,
     ) -> Result<ApiResponse> {
-        self.send(method, path, route, class, body.map_or(Body::None, Body::Json))
+        self.send(
+            method,
+            path,
+            route,
+            class,
+            body.map_or(Body::None, Body::Json),
+        )
     }
 
     /// `POST` a `multipart/form-data` request (`payload_json` plus files as
@@ -411,7 +417,13 @@ impl Client {
         payload: &serde_json::Value,
         files: &[Upload],
     ) -> Result<ApiResponse> {
-        self.send(Method::POST, path, route, Class::Write, Body::Multipart(payload, files))
+        self.send(
+            Method::POST,
+            path,
+            route,
+            Class::Write,
+            Body::Multipart(payload, files),
+        )
     }
 
     fn send(
