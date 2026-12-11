@@ -1,0 +1,239 @@
+#![allow(unused_imports)]
+//! End-to-end: discover → fetch → select → commit → idempotency → edit
+//! revision → liveness → delete → audit → reindex, against a stateful fake
+//! Discord.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use ostrakon::engine;
+use ostrakon::engine::Reporter;
+use ostrakon::engine::Workspace;
+use ostrakon::engine::delete::Verdict;
+use ostrakon_discord::Snowflake;
+use ostrakon_discord::client::Client;
+use ostrakon_discord::client::ClientConfig;
+use ostrakon_discord::client::Pacing;
+use ostrakon_discord::client::Token;
+use ostrakon_discord::model::deletability::Deletability;
+use ostrakon_index::Mark;
+use ostrakon_index::MessageFilter;
+use serde_json::Value;
+use serde_json::json;
+use wiremock::Mock;
+use wiremock::MockServer;
+use wiremock::Request;
+use wiremock::Respond;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::any;
+
+type R = Result<(), Box<dyn std::error::Error>>;
+
+mod common;
+use common::*;
+
+#[test]
+fn full_archive_and_delete_cycle() -> R {
+    let (_rt, server, state) = start()?;
+
+    let dir = tempfile::tempdir()?;
+    let mut ws = Workspace::open(&dir.path().join("archive"))?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    let client = Client::new(cfg)?;
+    let q = Quiet;
+
+    // 1. Discover + fetch: everything is viewable before archiving, incl. the attachment.
+    engine::discover::discover(&ws, &client, &Default::default(), &q)?;
+    assert_eq!(ws.me()?, Some(Snowflake(ME)));
+    let opts = engine::fetch::FetchOptions::default();
+    let r = engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &opts, &q)?;
+    assert_eq!(r.messages, 5);
+    let all = MessageFilter::default();
+    assert_eq!(ws.index.count_messages(Some(Snowflake(DM)), &all)?, 5);
+    let blobs = ws.index.message_blobs(Snowflake(30))?;
+    let photo = blobs
+        .iter()
+        .find(|b| b.role == "attachment")
+        .ok_or("attachment")?;
+    let sha = photo.sha256.clone().ok_or("photo not fetched")?;
+    assert_eq!(std::fs::read(ws.repo.blobs().path(&sha))?, b"PNGBYTES!");
+    // Non-CDN host (the fake server): the key is the URL as-is. Stripping of
+    // signed CDN params is covered by the profile's unit tests.
+    assert!(
+        photo
+            .url_key
+            .ends_with("/files/photo.png?ex=aa&is=bb&hm=cc")
+    );
+
+    // 2. Select 4 of 5 (not message 50) and commit.
+    let ids: Vec<Snowflake> = [10, 20, 30, 40].into_iter().map(Snowflake).collect();
+    ws.index.set_mark(&ids, Mark::Archive, true)?;
+    let c = engine::commit::commit(&mut ws, "first", &q)?;
+    assert!(c.bundle_id.is_some());
+    assert_eq!(c.messages, 4);
+    assert!(c.missing_media.is_empty());
+    assert!(
+        ws.index
+            .message(Snowflake(30))?
+            .is_some_and(|m| m.sealed_any && !m.pending)
+    );
+    assert!(
+        ws.index
+            .message(Snowflake(50))?
+            .is_some_and(|m| !m.sealed_any && m.pending),
+        "unselected stays staged"
+    );
+    assert!(engine::maintenance::verify(&ws, true, &q)?.is_empty());
+
+    // 3. Idempotent: refetch + recommit seals nothing new.
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &opts, &q)?;
+    let refresh = engine::fetch::FetchOptions {
+        refresh: true,
+        ..Default::default()
+    };
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &refresh, &q)?;
+    let c = engine::commit::commit(&mut ws, "again", &q)?;
+    assert_eq!(c.bundle_id, None, "no changes → no bundle");
+    assert_eq!(ws.repo.bundles()?.len(), 1);
+
+    // 4. An edit on Discord becomes a revision.
+    {
+        let mut st = state.lock().map_err(|_| "lock")?;
+        if let Some(m) = st.messages.get_mut(&10) {
+            m["content"] = json!("hello from me (edited)");
+            m["edited_timestamp"] = json!("2026-01-02T00:00:00.000000+00:00");
+        }
+    }
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &refresh, &q)?;
+    let m10 = ws.index.message(Snowflake(10))?.ok_or("m10")?;
+    assert_eq!(m10.revisions, 2);
+    assert!(m10.pending && m10.sealed_any);
+    assert_eq!(m10.content, "hello from me (edited)");
+
+    // 5. Delete plan: own+archived deletable; friend's blocked; edited-but-uncommitted blocked; unarchived blocked.
+    let del: Vec<Snowflake> = [10, 20, 30, 40, 50].into_iter().map(Snowflake).collect();
+    ws.index.set_mark(&del, Mark::Delete, true)?;
+    let plan = engine::delete::plan(&ws, &del, false)?;
+    let verdict = |id: u64| {
+        plan.items
+            .iter()
+            .find(|i| i.message.id == Snowflake(id))
+            .map(|i| i.verdict.clone())
+    };
+    assert_eq!(
+        verdict(30),
+        Some(Verdict::Delete(Deletability::OwnDeletable))
+    );
+    assert!(matches!(verdict(10), Some(Verdict::Blocked(r)) if r.contains("latest revision")));
+    assert!(matches!(verdict(20), Some(Verdict::Blocked(r)) if r.contains("others-dm")));
+    assert!(matches!(verdict(50), Some(Verdict::Blocked(r)) if r.contains("not archived")));
+
+    // Commit the edit, then message 10 becomes deletable too.
+    let c = engine::commit::commit(&mut ws, "edit", &q)?;
+    assert!(c.bundle_id.is_some());
+    let plan = engine::delete::plan(&ws, &del, false)?;
+    assert_eq!(plan.deletable().count(), 2);
+
+    // 6. Liveness before, delete, liveness after.
+    let live = engine::live::check_live(&ws, &client, &del, &q)?;
+    assert_eq!((live.live, live.gone), (5, 0));
+    let d = engine::delete::execute(&ws, &client, &plan, &q)?;
+    assert_eq!((d.deleted, d.already_gone, d.failed), (2, 0, 0));
+    assert_eq!(state.lock().map_err(|_| "lock")?.deletes, vec![10, 30]);
+    engine::commit::commit(&mut ws, "audit", &q)?;
+    let live = engine::live::check_live(&ws, &client, &del, &q)?;
+    assert_eq!((live.live, live.gone), (3, 2));
+    assert_eq!(
+        ws.index
+            .message(Snowflake(30))?
+            .and_then(|m| m.deletion)
+            .as_deref(),
+        Some("deleted")
+    );
+    // Re-running the delete is a no-op.
+    let plan = engine::delete::plan(&ws, &del, false)?;
+    assert_eq!(plan.deletable().count(), 0);
+
+    // 7. Everything survives a full rebuild from disk; the archive verifies;
+    //    and the archive is readable with nothing but zstd + JSON.
+    engine::commit::commit(&mut ws, "final", &q)?;
+    let before = ws.index.stats()?;
+    ws.reindex()?;
+    let after = ws.index.stats()?;
+    assert_eq!(
+        (before.messages, before.messages_sealed, before.records),
+        (after.messages, after.messages_sealed, after.records)
+    );
+    assert_eq!(
+        ws.index
+            .message(Snowflake(30))?
+            .and_then(|m| m.deletion)
+            .as_deref(),
+        Some("deleted")
+    );
+    assert_eq!(
+        ws.index.message(Snowflake(10))?.map(|m| m.revisions),
+        Some(2)
+    );
+    assert!(engine::maintenance::verify(&ws, true, &q)?.is_empty());
+    let mut lines = 0;
+    for b in ws.repo.bundles()? {
+        for s in &b.manifest.segments {
+            let raw = zstd::decode_all(std::fs::File::open(b.dir.join(&s.path))?)?;
+            for l in String::from_utf8(raw)?.lines() {
+                let v: Value = serde_json::from_str(l)?;
+                assert!(v["data"].is_object());
+                lines += 1;
+            }
+        }
+    }
+    assert_eq!(
+        lines as u64,
+        ws.index.stats()?.records - ws.index.stats()?.unsealed
+    );
+    assert!(!std::fs::read_to_string(dir.path().join("archive/FORMAT-v1.md"))?.is_empty());
+    let all_text: String = ws
+        .repo
+        .bundles()?
+        .iter()
+        .flat_map(|b| {
+            b.records()
+                .filter_map(Result::ok)
+                .map(|e| e.to_line().unwrap_or_default())
+        })
+        .collect();
+    assert!(
+        !all_text.contains("test-token"),
+        "token must never be archived"
+    );
+
+    // 8. The TUI shows the archive: open the DM, filter to my messages.
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+    let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+    let screen = ostrakon::tui::snapshot(
+        ws.second_handle()?,
+        Default::default(),
+        &[
+            key(KeyCode::Down),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('G')),
+            key(KeyCode::Char('k')),
+            key(KeyCode::Char('k')),
+        ],
+        160,
+        40,
+    )?;
+    if std::env::var_os("SHOW_TUI").is_some() {
+        println!("{screen}");
+    }
+    assert!(screen.contains("Direct messages"), "{screen}");
+    assert!(screen.contains("hi from friend"), "{screen}");
+    assert!(screen.contains("del"), "deleted status visible\n{screen}");
+    assert!(screen.contains("photo.png"), "attachment listed\n{screen}");
+    Ok(())
+}
