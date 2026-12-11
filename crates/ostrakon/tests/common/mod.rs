@@ -30,6 +30,19 @@ pub struct State {
     pub base: String,
     pub messages: BTreeMap<u64, Value>,
     pub deletes: Vec<u64>,
+    /// Messages that appear the moment the first DELETE arrives (a reply
+    /// racing with deletion).
+    pub on_delete: Vec<(u64, Value)>,
+}
+
+/// A reply from `author` to message `to`.
+pub fn reply(id: u64, author: u64, content: &str, to: u64) -> Value {
+    let mut m = message(id, author, content, None);
+    m["type"] = json!(19);
+    m["message_reference"] =
+        json!({"type": 0, "channel_id": DM.to_string(), "message_id": to.to_string()});
+    m["referenced_message"] = Value::Null;
+    m
 }
 
 pub fn user(id: u64, name: &str) -> Value {
@@ -74,6 +87,9 @@ impl Respond for Fake {
                 .next()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
+            for (k, v) in std::mem::take(&mut st.on_delete) {
+                st.messages.insert(k, v);
+            }
             return match st.messages.remove(&id) {
                 Some(_) => {
                     st.deletes.push(id);

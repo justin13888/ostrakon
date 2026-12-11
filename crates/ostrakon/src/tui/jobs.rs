@@ -167,11 +167,13 @@ pub fn spawn(
                     })?;
                     let c = engine::commit::commit(&mut ws, "deletion audit records", &rep)?;
                     Ok(format!(
-                        "{} deleted, {} already gone, {} failed; audit {}",
+                        "{} deleted, {} already gone, {} failed, {} skipped; {} replies archived first{}",
                         r.deleted,
                         r.already_gone,
                         r.failed,
-                        c.bundle_id.unwrap_or_default()
+                        r.skipped,
+                        r.replies_archived,
+                        c.bundle_id.map(|b| format!("; audit {b}")).unwrap_or_default()
                     ))
                 },
                 JobKind::Verify => {

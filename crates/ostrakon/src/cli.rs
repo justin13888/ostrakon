@@ -522,12 +522,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let r = with_client(&ws, &net, |c| engine::delete::execute(&ws, c, &plan, &rep))?;
             let c = engine::commit::commit(&mut ws, "deletion audit records", &rep)?;
             println!(
-                "{} deleted, {} already gone, {} failed; audit sealed in {}",
-                r.deleted,
-                r.already_gone,
-                r.failed,
-                c.bundle_id.unwrap_or_else(|| "(none)".into())
+                "{} deleted, {} already gone, {} failed, {} skipped at the last check; {} replies archived first; {} conversations",
+                r.deleted, r.already_gone, r.failed, r.skipped, r.replies_archived, r.conversations
             );
+            if let Some(b) = c.bundle_id {
+                println!("remaining audit records sealed in {b}");
+            }
         },
         Cmd::Verify { rehash_blobs } => {
             let problems = engine::maintenance::verify(&ws, rehash_blobs, &rep)?;

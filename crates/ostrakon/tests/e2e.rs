@@ -1,14 +1,8 @@
-#![allow(unused_imports)]
 //! End-to-end: discover → fetch → select → commit → idempotency → edit
 //! revision → liveness → delete → audit → reindex, against a stateful fake
 //! Discord.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::Mutex;
-
 use ostrakon::engine;
-use ostrakon::engine::Reporter;
 use ostrakon::engine::Workspace;
 use ostrakon::engine::delete::Verdict;
 use ostrakon_discord::Snowflake;
@@ -21,12 +15,6 @@ use ostrakon_index::Mark;
 use ostrakon_index::MessageFilter;
 use serde_json::Value;
 use serde_json::json;
-use wiremock::Mock;
-use wiremock::MockServer;
-use wiremock::Request;
-use wiremock::Respond;
-use wiremock::ResponseTemplate;
-use wiremock::matchers::any;
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
@@ -127,22 +115,33 @@ fn full_archive_and_delete_cycle() -> R {
         verdict(30),
         Some(Verdict::Delete(Deletability::OwnDeletable))
     );
-    assert!(matches!(verdict(10), Some(Verdict::Blocked(r)) if r.contains("latest revision")));
+    // Edited since archiving: deletable, but its newer revision is archived first.
+    assert_eq!(
+        verdict(10),
+        Some(Verdict::Delete(Deletability::OwnDeletable))
+    );
+    let prep10 = plan
+        .items
+        .iter()
+        .find(|i| i.message.id == Snowflake(10))
+        .map(|i| i.prepare.clone());
+    assert_eq!(prep10, Some(vec![engine::delete::Prepare::NewerRevision]));
     assert!(matches!(verdict(20), Some(Verdict::Blocked(r)) if r.contains("others-dm")));
     assert!(matches!(verdict(50), Some(Verdict::Blocked(r)) if r.contains("not archived")));
-
-    // Commit the edit, then message 10 becomes deletable too.
-    let c = engine::commit::commit(&mut ws, "edit", &q)?;
-    assert!(c.bundle_id.is_some());
-    let plan = engine::delete::plan(&ws, &del, false)?;
     assert_eq!(plan.deletable().count(), 2);
 
     // 6. Liveness before, delete, liveness after.
     let live = engine::live::check_live(&ws, &client, &del, &q)?;
     assert_eq!((live.live, live.gone), (5, 0));
     let d = engine::delete::execute(&ws, &client, &plan, &q)?;
-    assert_eq!((d.deleted, d.already_gone, d.failed), (2, 0, 0));
+    assert_eq!(
+        (d.deleted, d.already_gone, d.failed, d.skipped),
+        (2, 0, 0, 0)
+    );
     assert_eq!(state.lock().map_err(|_| "lock")?.deletes, vec![10, 30]);
+    // The edit was sealed before message 10 was deleted.
+    let m10 = ws.index.message(Snowflake(10))?.ok_or("m10")?;
+    assert!(m10.sealed_any && !m10.pending);
     engine::commit::commit(&mut ws, "audit", &q)?;
     let live = engine::live::check_live(&ws, &client, &del, &q)?;
     assert_eq!((live.live, live.gone), (3, 2));
@@ -235,5 +234,107 @@ fn full_archive_and_delete_cycle() -> R {
     assert!(screen.contains("hi from friend"), "{screen}");
     assert!(screen.contains("del"), "deleted status visible\n{screen}");
     assert!(screen.contains("photo.png"), "attachment listed\n{screen}");
+    Ok(())
+}
+
+/// Deletion keeps reply chains intact even though reading and deleting are not
+/// atomic: replies known at plan time, replies posted after planning, edits
+/// made after archiving, and a reply racing with the delete itself are all
+/// archived, and each before the message they depend on is gone.
+#[test]
+fn deletion_keeps_reply_chains_and_handles_races() -> R {
+    let (_rt, server, state) = start()?;
+    // The friend's message 40 replies to my photo (30).
+    {
+        let mut st = state.lock().map_err(|_| "lock")?;
+        st.messages.insert(40, reply(40, FRIEND, "nice photo", 30));
+    }
+    let dir = tempfile::tempdir()?;
+    let mut ws = Workspace::open(&dir.path().join("archive"))?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    let client = Client::new(cfg)?;
+    let q = Quiet;
+    engine::discover::discover(&ws, &client, &Default::default(), &q)?;
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &Default::default(), &q)?;
+    assert_eq!(
+        ws.index.message(Snowflake(40))?.map(|m| m.ref_id),
+        Some(Some(Snowflake(30)))
+    );
+
+    // Archive only my own messages 10 and 30.
+    let mine = [Snowflake(10), Snowflake(30)];
+    ws.index.set_mark(&mine, Mark::Archive, true)?;
+    engine::commit::commit(&mut ws, "mine", &q)?;
+
+    // Plan: 30 needs its (unarchived) reply 40 archived first.
+    let plan = engine::delete::plan(&ws, &mine, false)?;
+    assert_eq!(plan.deletable().count(), 2);
+    let prep30 = plan
+        .items
+        .iter()
+        .find(|i| i.message.id == Snowflake(30))
+        .map(|i| i.prepare.clone());
+    assert_eq!(
+        prep30,
+        Some(vec![engine::delete::Prepare::Reply(Snowflake(40))])
+    );
+
+    // After planning, Discord moves on: a new reply to 10, an edit of 10, and
+    // a reply to 30 that lands while the deletes are running.
+    {
+        let mut st = state.lock().map_err(|_| "lock")?;
+        st.messages
+            .insert(60, reply(60, FRIEND, "replying to hello", 10));
+        if let Some(m) = st.messages.get_mut(&10) {
+            m["content"] = json!("hello (edited after archiving)");
+            m["edited_timestamp"] = json!("2026-01-03T00:00:00.000000+00:00");
+        }
+        st.on_delete
+            .push((70, reply(70, FRIEND, "wait, where did it go?", 30)));
+    }
+    let d = engine::delete::execute(&ws, &client, &plan, &q)?;
+    assert_eq!(
+        (d.deleted, d.skipped, d.failed, d.conversations),
+        (2, 0, 0, 1)
+    );
+    assert_eq!(d.replies_archived, 3, "40 and 60 before deleting, 70 after");
+    assert_eq!(state.lock().map_err(|_| "lock")?.deletes, vec![10, 30]);
+
+    // Every reply and the late edit are archived.
+    for id in [40, 60, 70] {
+        let m = ws.index.message(Snowflake(id))?.ok_or("reply")?;
+        assert!(m.sealed_any && !m.pending, "reply {id} archived");
+    }
+    let m10 = ws.index.message(Snowflake(10))?.ok_or("m10")?;
+    assert!(m10.sealed_any && !m10.pending && m10.content.contains("edited after archiving"));
+
+    // Ordering: 40 and 60 were sealed in a bundle before the one holding the
+    // delete results; 70 (which raced) in the audit bundle or later.
+    let bundles = ws.repo.bundles()?;
+    let position = |pred: &dyn Fn(&ostrakon_format::envelope::Envelope) -> bool| -> Option<usize> {
+        bundles
+            .iter()
+            .position(|b| b.records().flatten().any(|e| pred(&e)))
+    };
+    let msg = |id: u64| {
+        move |e: &ostrakon_format::envelope::Envelope| {
+            e.record_type == "discord.message" && e.key.ends_with(&format!(":{id}"))
+        }
+    };
+    let result_for = |id: u64| {
+        move |e: &ostrakon_format::envelope::Envelope| {
+            e.record_type == "action.delete"
+                && e.key.ends_with(&format!(":{id}"))
+                && e.data.get().contains("\"result\"")
+        }
+    };
+    let deleted10 = position(&result_for(10)).ok_or("audit 10")?;
+    let deleted30 = position(&result_for(30)).ok_or("audit 30")?;
+    assert!(position(&msg(60)).ok_or("60")? < deleted10);
+    assert!(position(&msg(40)).ok_or("40")? < deleted30);
+    assert!(position(&msg(70)).is_some());
+    assert!(engine::maintenance::verify(&ws, true, &q)?.is_empty());
     Ok(())
 }

@@ -83,15 +83,21 @@ Run `ostrakon --help` for everything, including `gaps`, `stats`, `reindex`,
 
 ## Deletion safety
 
-A message is deleted only if its latest revision **and all of its media** are
-in a sealed bundle (the media is re-hashed right before deleting), and Discord
-allows the deletion:
+Only your own messages of a deletable type, in DMs and group DMs, can be
+deleted. Other people's messages can never be deleted.
 
-- it is your own message of a deletable type, or
-- with `--allow-moderation-deletes`, someone else's message in a server channel
-  where you have Manage Messages.
+Reading and deleting can't happen atomically, so `delete --execute` works
+through one conversation at a time, at most 100 messages per cycle. Each
+cycle:
 
-You can never delete other people's messages in DMs or group DMs. See
+1. fetches new messages and re-reads the ones to delete;
+2. archives anything deleting would lose: newer edits, media, and **every reply
+   to a message being deleted** (a reply embeds the message it answers);
+3. deletes each message only if, at that moment, its latest revision, its
+   re-hashed media and all of its replies are in a sealed bundle;
+4. fetches again and archives replies that arrived during the deletes.
+
+The plan (`ostrakon delete`) lists this extra archiving before you confirm. See
 [ADR 0006](docs/decisions/0006-deletion-invariants.md).
 
 ## The archive format

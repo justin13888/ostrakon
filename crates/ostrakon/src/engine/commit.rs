@@ -48,13 +48,45 @@ fn message_id_of(key: &str, prefix: &str) -> Option<u64> {
 /// channels, guilds, members, relationships, profiles, avatars, audit
 /// records). Unselected messages stay staged.
 pub fn commit(ws: &mut Workspace, note: &str, rep: &dyn Reporter) -> anyhow::Result<CommitReport> {
-    let selected: HashSet<u64> = ws
+    commit_scoped(ws, note, None, rep)
+}
+
+/// Like [`commit`], but with `channel` set only that conversation's
+/// selected messages (and their reactions and media) are sealed; staged
+/// context is always included.
+pub fn commit_scoped(
+    ws: &mut Workspace,
+    note: &str,
+    channel: Option<ostrakon_discord::Snowflake>,
+    rep: &dyn Reporter,
+) -> anyhow::Result<CommitReport> {
+    let mut selected: HashSet<u64> = ws
         .index
         .marked(Mark::Archive)?
         .into_iter()
         .map(|s| s.0)
         .collect();
-    let (selected_blob_keys, missing_media) = ws.index.selected_blob_keys()?;
+    let (mut selected_blob_keys, mut missing_media) = ws.index.selected_blob_keys()?;
+    if let Some(ch) = channel {
+        let mut keep = HashSet::new();
+        let mut keys = HashSet::new();
+        for id in &selected {
+            if let Some(m) = ws.index.message(ostrakon_discord::Snowflake(*id))?
+                && m.channel_id == ch
+            {
+                keep.insert(*id);
+                keys.extend(ws.index.message_blob_keys(m.id)?);
+            }
+        }
+        selected = keep;
+        selected_blob_keys.retain(|k| keys.contains(k));
+        missing_media.retain(|m| {
+            m.strip_prefix("message ")
+                .and_then(|r| r.split(':').next())
+                .and_then(|id| id.parse::<u64>().ok())
+                .is_some_and(|id| selected.contains(&id))
+        });
+    }
     let mut out = CommitReport {
         missing_media,
         ..Default::default()
