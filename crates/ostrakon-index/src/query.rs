@@ -1,0 +1,760 @@
+//! Read-side queries for the CLI and TUI.
+
+use ostrakon_discord::Snowflake;
+use ostrakon_discord::model::view::ChannelView;
+use ostrakon_discord::model::view::channel_type;
+use ostrakon_format::envelope::Envelope;
+use rusqlite::OptionalExtension;
+use rusqlite::params;
+use rusqlite::types::Value as SqlValue;
+
+use crate::Index;
+use crate::Result;
+use crate::sid;
+
+fn uid(v: i64) -> Snowflake {
+    Snowflake(u64::try_from(v).unwrap_or(0))
+}
+
+/// A channel with counts, for the tree view.
+#[derive(Debug, Clone)]
+pub struct ChannelRow {
+    /// Id.
+    pub id: Snowflake,
+    /// Type number.
+    pub kind: u8,
+    /// Guild.
+    pub guild_id: Option<Snowflake>,
+    /// Guild name.
+    pub guild_name: Option<String>,
+    /// Parent (category or thread parent).
+    pub parent_id: Option<Snowflake>,
+    /// Human name (DM: recipients).
+    pub display: String,
+    /// Sort position.
+    pub position: i64,
+    /// Messages indexed.
+    pub messages: u64,
+    /// Messages whose latest revision is not sealed.
+    pub pending: u64,
+    /// Messages with a sealed revision.
+    pub sealed: u64,
+    /// Marked for archive.
+    pub marked_archive: u64,
+    /// Marked for deletion.
+    pub marked_delete: u64,
+    /// Fetch state.
+    pub backfill_done: bool,
+    /// Last fetch error.
+    pub error: Option<String>,
+}
+
+/// Message list filter.
+#[derive(Debug, Clone, Default)]
+pub struct MessageFilter {
+    /// Only this author.
+    pub author: Option<Snowflake>,
+    /// Only messages with media.
+    pub has_media: bool,
+    /// FTS5 query on content.
+    pub text: Option<String>,
+    /// Only marked for archive.
+    pub marked_archive: bool,
+    /// Only marked for deletion.
+    pub marked_delete: bool,
+    /// Only messages with a pending (unsealed) latest revision.
+    pub pending: bool,
+    /// Only messages with a sealed revision.
+    pub sealed: bool,
+}
+
+/// A message row.
+#[derive(Debug, Clone)]
+pub struct MessageRow {
+    /// Id.
+    pub id: Snowflake,
+    /// Channel.
+    pub channel_id: Snowflake,
+    /// Author.
+    pub author_id: Snowflake,
+    /// Author display name.
+    pub author_name: String,
+    /// Message type.
+    pub kind: u8,
+    /// Timestamp (ISO 8601).
+    pub ts: String,
+    /// Content.
+    pub content: String,
+    /// Edited.
+    pub edited: bool,
+    /// Attachments.
+    pub n_attach: u32,
+    /// Message-scoped media items.
+    pub n_media: u32,
+    /// Distinct revisions captured.
+    pub revisions: u32,
+    /// Some revision sealed.
+    pub sealed_any: bool,
+    /// Latest revision unsealed.
+    pub pending: bool,
+    /// Marked for archive.
+    pub mark_archive: bool,
+    /// Marked for delete.
+    pub mark_delete: bool,
+    /// Last liveness check result.
+    pub live: Option<bool>,
+    /// Deletion state.
+    pub deletion: Option<String>,
+}
+
+/// A blob attached to a message.
+#[derive(Debug, Clone)]
+pub struct MessageBlob {
+    /// Normalized URL.
+    pub url_key: String,
+    /// Role.
+    pub role: String,
+    /// Filename.
+    pub filename: Option<String>,
+    /// Stored hash, if fetched.
+    pub sha256: Option<String>,
+    /// MIME type.
+    pub content_type: Option<String>,
+    /// Size.
+    pub size: Option<u64>,
+}
+
+/// A gap summary row.
+#[derive(Debug, Clone)]
+pub struct GapRow {
+    /// Record type.
+    pub record_type: String,
+    /// JSON path.
+    pub path: String,
+    /// Message.
+    pub message: String,
+    /// Occurrences.
+    pub count: u64,
+    /// Example record key.
+    pub example_key: String,
+}
+
+/// An unsealed record.
+#[derive(Debug, Clone)]
+pub struct UnsealedRecord {
+    /// Row id.
+    pub id: i64,
+    /// Type.
+    pub record_type: String,
+    /// Key.
+    pub key: String,
+    /// Envelope line.
+    pub line: String,
+}
+
+/// Overall counts.
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    /// Records indexed.
+    pub records: u64,
+    /// Unsealed records.
+    pub unsealed: u64,
+    /// Messages.
+    pub messages: u64,
+    /// Messages with a sealed revision.
+    pub messages_sealed: u64,
+    /// Channels.
+    pub channels: u64,
+    /// Users.
+    pub users: u64,
+    /// Blobs.
+    pub blobs: u64,
+    /// Distinct gap kinds.
+    pub gaps: u64,
+}
+
+/// Which mark to set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// Archive selection.
+    Archive,
+    /// Delete selection.
+    Delete,
+}
+
+impl Mark {
+    fn col(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Delete => "del",
+        }
+    }
+}
+
+fn filter_sql(f: &MessageFilter, args: &mut Vec<SqlValue>) -> String {
+    let mut w = Vec::new();
+    if let Some(a) = f.author {
+        args.push(SqlValue::Integer(sid(a.0)));
+        w.push(format!("m.author_id = ?{}", args.len()));
+    }
+    if f.has_media {
+        w.push("m.n_media > 0".to_owned());
+    }
+    if let Some(t) = f.text.as_ref().filter(|t| !t.trim().is_empty()) {
+        // Quote the query so user input is treated as a phrase, not FTS syntax.
+        args.push(SqlValue::Text(format!("\"{}\"", t.replace('"', "\"\""))));
+        w.push(format!(
+            "m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{})",
+            args.len()
+        ));
+    }
+    if f.marked_archive {
+        w.push("COALESCE(k.archive, 0) = 1".to_owned());
+    }
+    if f.marked_delete {
+        w.push("COALESCE(k.del, 0) = 1".to_owned());
+    }
+    if f.pending {
+        w.push("m.pending = 1".to_owned());
+    }
+    if f.sealed {
+        w.push("m.sealed_any = 1".to_owned());
+    }
+    if w.is_empty() {
+        String::new()
+    } else {
+        format!(" AND {}", w.join(" AND "))
+    }
+}
+
+const MSG_COLS: &str = "m.id, m.channel_id, m.author_id, COALESCE(u.global_name, u.username, ''), m.kind, m.ts, m.content, m.edited,
+    m.n_attach, m.n_media, m.revisions, m.sealed_any, m.pending, COALESCE(k.archive, 0), COALESCE(k.del, 0), l.live, d.state";
+const MSG_JOINS: &str = "FROM messages m LEFT JOIN users u ON u.id = m.author_id LEFT JOIN marks k ON k.message_id = m.id
+    LEFT JOIN liveness l ON l.message_id = m.id LEFT JOIN deletions d ON d.message_id = m.id";
+
+fn msg_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok(MessageRow {
+        id: uid(r.get(0)?),
+        channel_id: uid(r.get(1)?),
+        author_id: uid(r.get(2)?),
+        author_name: r.get(3)?,
+        kind: u8::try_from(r.get::<_, i64>(4)?).unwrap_or(255),
+        ts: r.get(5)?,
+        content: r.get(6)?,
+        edited: r.get::<_, i64>(7)? != 0,
+        n_attach: u32::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+        n_media: u32::try_from(r.get::<_, i64>(9)?).unwrap_or(0),
+        revisions: u32::try_from(r.get::<_, i64>(10)?).unwrap_or(0),
+        sealed_any: r.get::<_, i64>(11)? != 0,
+        pending: r.get::<_, i64>(12)? != 0,
+        mark_archive: r.get::<_, i64>(13)? != 0,
+        mark_delete: r.get::<_, i64>(14)? != 0,
+        live: r.get::<_, Option<i64>>(15)?.map(|v| v != 0),
+        deletion: r.get(16)?,
+    })
+}
+
+impl Index {
+    /// All channels with counts.
+    pub fn channels(&self) -> Result<Vec<ChannelRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.kind, c.guild_id, g.name, c.parent_id, c.name, COALESCE(c.position, 0), r.line,
+                (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id),
+                (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id AND m.pending = 1),
+                (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id AND m.sealed_any = 1),
+                (SELECT COUNT(*) FROM messages m JOIN marks k ON k.message_id = m.id WHERE m.channel_id = c.id AND k.archive = 1),
+                (SELECT COUNT(*) FROM messages m JOIN marks k ON k.message_id = m.id WHERE m.channel_id = c.id AND k.del = 1),
+                COALESCE(s.backfill_done, 0), s.error
+             FROM channels c LEFT JOIN guilds g ON g.id = c.guild_id JOIN records r ON r.id = c.record_id
+             LEFT JOIN channel_state s ON s.channel_id = c.id
+             ORDER BY c.guild_id IS NOT NULL, g.name, c.guild_id, COALESCE(c.position, 0), c.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let line: String = r.get(7)?;
+            Ok((
+                ChannelRow {
+                    id: uid(r.get(0)?),
+                    kind: u8::try_from(r.get::<_, i64>(1)?).unwrap_or(255),
+                    guild_id: r.get::<_, Option<i64>>(2)?.map(uid),
+                    guild_name: r.get(3)?,
+                    parent_id: r.get::<_, Option<i64>>(4)?.map(uid),
+                    display: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    position: r.get(6)?,
+                    messages: r.get::<_, i64>(8)?.try_into().unwrap_or(0),
+                    pending: r.get::<_, i64>(9)?.try_into().unwrap_or(0),
+                    sealed: r.get::<_, i64>(10)?.try_into().unwrap_or(0),
+                    marked_archive: r.get::<_, i64>(11)?.try_into().unwrap_or(0),
+                    marked_delete: r.get::<_, i64>(12)?.try_into().unwrap_or(0),
+                    backfill_done: r.get::<_, i64>(13)? != 0,
+                    error: r.get(14)?,
+                },
+                line,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (mut c, line) = row?;
+            if c.display.is_empty()
+                && let Ok(env) = Envelope::from_line(&line)
+                && let Ok(v) = env.data_as::<ChannelView>()
+            {
+                let names: Vec<&str> = v.recipients.iter().map(|u| u.display()).collect();
+                c.display = if names.is_empty() {
+                    format!("channel {}", c.id)
+                } else {
+                    names.join(", ")
+                };
+            }
+            out.push(c);
+        }
+        Ok(out)
+    }
+
+    /// One channel's lenient view.
+    pub fn channel_view(&self, id: Snowflake) -> Result<Option<ChannelView>> {
+        let line: Option<String> = self
+            .conn
+            .query_row("SELECT r.line FROM channels c JOIN records r ON r.id = c.record_id WHERE c.id = ?1", [sid(id.0)], |r| r.get(0))
+            .optional()?;
+        Ok(line
+            .and_then(|l| Envelope::from_line(&l).ok())
+            .and_then(|e| e.data_as().ok()))
+    }
+
+    /// Latest record of `(type, key)`.
+    pub fn latest(&self, record_type: &str, key: &str) -> Result<Option<Envelope>> {
+        let line: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT line FROM records WHERE type = ?1 AND key = ?2 ORDER BY observed_at DESC, id DESC LIMIT 1",
+                params![record_type, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match line {
+            Some(l) => Some(Envelope::from_line(&l)?),
+            None => None,
+        })
+    }
+
+    /// Messages in a channel (or all channels if `None`), newest first.
+    pub fn messages(
+        &self,
+        channel: Option<Snowflake>,
+        f: &MessageFilter,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<MessageRow>> {
+        let mut args = Vec::new();
+        let chan = match channel {
+            Some(c) => {
+                args.push(SqlValue::Integer(sid(c.0)));
+                "m.channel_id = ?1".to_owned()
+            },
+            None => "1 = 1".to_owned(),
+        };
+        let w = filter_sql(f, &mut args);
+        args.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+        let lim = args.len();
+        args.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(0)));
+        let off = args.len();
+        let sql = format!(
+            "SELECT {MSG_COLS} {MSG_JOINS} WHERE {chan}{w} ORDER BY m.id DESC LIMIT ?{lim} OFFSET ?{off}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), msg_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Count messages matching.
+    pub fn count_messages(&self, channel: Option<Snowflake>, f: &MessageFilter) -> Result<u64> {
+        let mut args = Vec::new();
+        let chan = match channel {
+            Some(c) => {
+                args.push(SqlValue::Integer(sid(c.0)));
+                "m.channel_id = ?1".to_owned()
+            },
+            None => "1 = 1".to_owned(),
+        };
+        let w = filter_sql(f, &mut args);
+        let sql = format!(
+            "SELECT COUNT(*) FROM messages m LEFT JOIN marks k ON k.message_id = m.id WHERE {chan}{w}"
+        );
+        let n: i64 = self
+            .conn
+            .query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// Ids of all messages matching (for bulk marking).
+    pub fn message_ids(
+        &self,
+        channel: Option<Snowflake>,
+        f: &MessageFilter,
+    ) -> Result<Vec<Snowflake>> {
+        let mut args = Vec::new();
+        let chan = match channel {
+            Some(c) => {
+                args.push(SqlValue::Integer(sid(c.0)));
+                "m.channel_id = ?1".to_owned()
+            },
+            None => "1 = 1".to_owned(),
+        };
+        let w = filter_sql(f, &mut args);
+        let sql = format!(
+            "SELECT m.id FROM messages m LEFT JOIN marks k ON k.message_id = m.id WHERE {chan}{w} ORDER BY m.id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))?;
+        Ok(rows.map(|r| r.map(uid)).collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A single message row.
+    pub fn message(&self, id: Snowflake) -> Result<Option<MessageRow>> {
+        let sql = format!("SELECT {MSG_COLS} {MSG_JOINS} WHERE m.id = ?1");
+        Ok(self.conn.query_row(&sql, [sid(id.0)], msg_row).optional()?)
+    }
+
+    /// Every captured revision of a message, oldest first, with sealed flags.
+    pub fn message_revisions(
+        &self,
+        channel: Snowflake,
+        id: Snowflake,
+    ) -> Result<Vec<(Envelope, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT line, sealed FROM records WHERE type = 'discord.message' AND key = ?1 ORDER BY observed_at, id",
+        )?;
+        let rows = stmt.query_map([format!("discord:message:{channel}:{id}")], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (line, sealed) = row?;
+            out.push((Envelope::from_line(&line)?, sealed));
+        }
+        Ok(out)
+    }
+
+    /// Media referenced by a message and whether it has been fetched.
+    pub fn message_blobs(&self, id: Snowflake) -> Result<Vec<MessageBlob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT mb.url_key, mb.role, COALESCE(mb.filename, b.filename), b.sha256, b.content_type, b.size
+             FROM message_blobs mb LEFT JOIN blobs b ON b.url_key = mb.url_key WHERE mb.message_id = ?1 ORDER BY mb.role, mb.url_key",
+        )?;
+        let rows = stmt.query_map([sid(id.0)], |r| {
+            Ok(MessageBlob {
+                url_key: r.get(0)?,
+                role: r.get(1)?,
+                filename: r.get(2)?,
+                sha256: r.get(3)?,
+                content_type: r.get(4)?,
+                size: r
+                    .get::<_, Option<i64>>(5)?
+                    .and_then(|s| u64::try_from(s).ok()),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Reaction-user records for a message.
+    pub fn reaction_records(&self, channel: Snowflake, id: Snowflake) -> Result<Vec<Envelope>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT line FROM records WHERE type = 'discord.reaction_users' AND key LIKE ?1 ESCAPE '\\' ORDER BY observed_at",
+        )?;
+        let rows = stmt.query_map(
+            [format!("discord:reaction\\_users:{channel}:{id}:%")],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for l in rows {
+            out.push(Envelope::from_line(&l?)?);
+        }
+        Ok(out)
+    }
+
+    /// Set or clear a mark on messages.
+    pub fn set_mark(&self, ids: &[Snowflake], mark: Mark, on: bool) -> Result<()> {
+        let col = mark.col();
+        let mut stmt = self.conn.prepare(&format!(
+            "INSERT INTO marks (message_id, {col}) VALUES (?1, ?2) ON CONFLICT (message_id) DO UPDATE SET {col} = excluded.{col}"
+        ))?;
+        for id in ids {
+            stmt.execute(params![sid(id.0), i64::from(on)])?;
+        }
+        Ok(())
+    }
+
+    /// Ids marked with `mark`.
+    pub fn marked(&self, mark: Mark) -> Result<Vec<Snowflake>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT message_id FROM marks WHERE {} = 1 ORDER BY message_id",
+            mark.col()
+        ))?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        Ok(rows.map(|r| r.map(uid)).collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Up to `limit` unsealed records with row id > `after_id`, in id order
+    /// (keyset pagination: memory stays bounded for any staging size).
+    pub fn unsealed_page(&self, after_id: i64, limit: u32) -> Result<Vec<UnsealedRecord>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id, type, key, line FROM records WHERE sealed = 0 AND id > ?1 ORDER BY id LIMIT ?2")?;
+        let rows = stmt.query_map(params![after_id, limit], |r| {
+            Ok(UnsealedRecord {
+                id: r.get(0)?,
+                record_type: r.get(1)?,
+                key: r.get(2)?,
+                line: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Visit every unsealed record in id order, a page at a time.
+    pub fn for_each_unsealed(
+        &self,
+        mut f: impl FnMut(&UnsealedRecord) -> Result<()>,
+    ) -> Result<()> {
+        let mut after = 0;
+        loop {
+            let page = self.unsealed_page(after, 2000)?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = last.id;
+            for r in &page {
+                f(r)?;
+            }
+        }
+    }
+
+    /// Highest record row id (cheap progress counter).
+    pub fn max_record_id(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM records", [], |r| r.get(0))?)
+    }
+
+    /// Thread channels whose parent is `parent`.
+    pub fn child_threads(&self, parent: Snowflake) -> Result<Vec<Snowflake>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM channels WHERE parent_id = ?1 AND kind IN (10, 11, 12) ORDER BY id",
+        )?;
+        let rows = stmt.query_map([sid(parent.0)], |r| r.get::<_, i64>(0))?;
+        Ok(rows.map(|r| r.map(uid)).collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Media url_keys referenced by archive-marked messages, and the
+    /// message-scoped ones among them that are not fetched yet.
+    pub fn selected_blob_keys(&self) -> Result<(std::collections::HashSet<String>, Vec<String>)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT mb.message_id, mb.url_key, mb.role, b.sha256 FROM message_blobs mb JOIN marks k ON k.message_id = mb.message_id
+             LEFT JOIN blobs b ON b.url_key = mb.url_key WHERE k.archive = 1",
+        )?;
+        let mut keys = std::collections::HashSet::new();
+        let mut missing = Vec::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (mid, key, role, sha) = row?;
+            if sha.is_none() && role != "avatar" {
+                missing.push(format!("message {mid}: {key}"));
+            }
+            keys.insert(key);
+        }
+        Ok((keys, missing))
+    }
+
+    /// Page of messages strictly older than `before` (keyset, newest first).
+    pub fn messages_before(
+        &self,
+        before: Option<Snowflake>,
+        f: &MessageFilter,
+        limit: u64,
+    ) -> Result<Vec<MessageRow>> {
+        let mut args = Vec::new();
+        let cond = match before {
+            Some(b) => {
+                args.push(SqlValue::Integer(sid(b.0)));
+                "m.id < ?1".to_owned()
+            },
+            None => "1 = 1".to_owned(),
+        };
+        let w = filter_sql(f, &mut args);
+        args.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+        let lim = args.len();
+        let sql = format!(
+            "SELECT {MSG_COLS} {MSG_JOINS} WHERE {cond}{w} ORDER BY m.id DESC LIMIT ?{lim}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), msg_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Blob `url_key`s referenced by a message.
+    pub fn message_blob_keys(&self, id: Snowflake) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT url_key FROM message_blobs WHERE message_id = ?1")?;
+        let rows = stmt.query_map([sid(id.0)], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `(sha256, sealed)` for a fetched blob url_key.
+    pub fn blob_by_key(&self, url_key: &str) -> Result<Option<(String, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT b.sha256, r.sealed FROM blobs b JOIN records r ON r.id = b.record_id WHERE b.url_key = ?1",
+                [url_key],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?)
+    }
+
+    /// Every sha256 referenced by any indexed `blob.fetched` record.
+    pub fn all_blob_shas(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT DISTINCT sha256 FROM blobs")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Gap summary.
+    pub fn gaps(&self) -> Result<Vec<GapRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT g.type, g.path, g.message, COUNT(*), MIN(r.key) FROM gaps g JOIN records r ON r.id = g.record_id
+             GROUP BY g.type, g.path, g.message ORDER BY COUNT(*) DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(GapRow {
+                record_type: r.get(0)?,
+                path: r.get(1)?,
+                message: r.get(2)?,
+                count: r.get::<_, i64>(3)?.try_into().unwrap_or(0),
+                example_key: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Overall statistics.
+    pub fn stats(&self) -> Result<Stats> {
+        let q = |sql: &str| -> Result<u64> {
+            let n: i64 = self.conn.query_row(sql, [], |r| r.get(0))?;
+            Ok(u64::try_from(n).unwrap_or(0))
+        };
+        Ok(Stats {
+            records: q("SELECT COUNT(*) FROM records")?,
+            unsealed: q("SELECT COUNT(*) FROM records WHERE sealed = 0")?,
+            messages: q("SELECT COUNT(*) FROM messages")?,
+            messages_sealed: q("SELECT COUNT(*) FROM messages WHERE sealed_any = 1")?,
+            channels: q("SELECT COUNT(*) FROM channels")?,
+            users: q("SELECT COUNT(*) FROM users")?,
+            blobs: q("SELECT COUNT(*) FROM blobs")?,
+            gaps: q("SELECT COUNT(DISTINCT type || path || message) FROM gaps")?,
+        })
+    }
+
+    /// Fetch cursor of a channel: `(newest, oldest, backfill_done)`.
+    pub fn channel_state(
+        &self,
+        id: Snowflake,
+    ) -> Result<(Option<Snowflake>, Option<Snowflake>, bool)> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT newest, oldest, backfill_done FROM channel_state WHERE channel_id = ?1",
+                [sid(id.0)],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?.map(uid),
+                        r.get::<_, Option<i64>>(1)?.map(uid),
+                        r.get::<_, i64>(2)? != 0,
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or((None, None, false)))
+    }
+
+    /// Update a channel's fetch cursor.
+    pub fn set_channel_state(
+        &self,
+        id: Snowflake,
+        newest: Option<Snowflake>,
+        oldest: Option<Snowflake>,
+        backfill_done: bool,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO channel_state (channel_id, newest, oldest, backfill_done, last_fetch, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (channel_id) DO UPDATE SET newest = excluded.newest, oldest = excluded.oldest,
+               backfill_done = excluded.backfill_done, last_fetch = excluded.last_fetch, error = excluded.error",
+            params![
+                sid(id.0),
+                newest.map(|n| sid(n.0)),
+                oldest.map(|o| sid(o.0)),
+                i64::from(backfill_done),
+                jiff::Timestamp::now().to_string(),
+                error
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Guild roles + own member roles, as raw records (for permission math).
+    pub fn member_roles(
+        &self,
+        guild: Snowflake,
+        user: Snowflake,
+    ) -> Result<Option<Vec<Snowflake>>> {
+        let roles: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT roles FROM members WHERE guild_id = ?1 AND user_id = ?2",
+                [sid(guild.0), sid(user.0)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(roles.and_then(|r| serde_json::from_str(&r).ok()))
+    }
+
+    /// Ids of users the account has a relationship with or shares a DM/group DM with.
+    pub fn people(&self) -> Result<Vec<Snowflake>> {
+        let mut out: Vec<Snowflake> = Vec::new();
+        let mut stmt = self.conn.prepare("SELECT user_id FROM relationships")?;
+        for r in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+            out.push(uid(r?));
+        }
+        for c in self.channels()? {
+            if matches!(c.kind, channel_type::DM | channel_type::GROUP_DM)
+                && let Some(v) = self.channel_view(c.id)?
+            {
+                out.extend(v.recipients.iter().map(|u| u.id));
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Known message ids in `channel` between `lo` and `hi` inclusive.
+    pub fn message_ids_in_range(
+        &self,
+        channel: Snowflake,
+        lo: Snowflake,
+        hi: Snowflake,
+    ) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND id BETWEEN ?2 AND ?3",
+            params![sid(channel.0), sid(lo.0), sid(hi.0)],
+            |r| r.get(0),
+        )?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+}
