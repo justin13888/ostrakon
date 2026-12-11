@@ -23,6 +23,8 @@ pub fn is_discord_cdn_host(host: &str) -> bool {
 /// This is a pure string algorithm (FORMAT.md §7) so any implementation gets
 /// identical bytes: no URL parsing, decoding or re-encoding.
 ///
+/// 0. `s` contains no byte `0x00`–`0x20` or `0x7F` (whitespace or control):
+///    only a bare URL is a URL, never text that starts with one.
 /// 1. `s` starts with exactly `https://` or `http://`.
 /// 2. The authority runs to the first `/`, `?` or `#`; ASCII-lowercased it
 ///    must be a Discord CDN host.
@@ -32,6 +34,9 @@ pub fn is_discord_cdn_host(host: &str) -> bool {
 /// 5. If nothing was dropped: `None`. Otherwise rejoin with `&`, omitting the
 ///    `?` if no items remain; everything else is byte-identical.
 pub fn strip_volatile(s: &str) -> Option<String> {
+    if s.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
     let rest = s
         .strip_prefix("https://")
         .or_else(|| s.strip_prefix("http://"))?;
@@ -112,9 +117,9 @@ mod tests {
         assert_eq!(strip_volatile("https://example.com/a.png?ex=1"), None);
         // Bytes outside the dropped items are untouched: no re-encoding.
         assert_eq!(
-            strip_volatile("https://CDN.discordapp.com/a%7E/b c.png?x=%7E~&ex=1&y=a/b:c#frag")
+            strip_volatile("https://CDN.discordapp.com/a%7E/b%20c.png?x=%7E~&ex=1&y=a/b:c#frag")
                 .as_deref(),
-            Some("https://CDN.discordapp.com/a%7E/b c.png?x=%7E~&y=a/b:c#frag")
+            Some("https://CDN.discordapp.com/a%7E/b%20c.png?x=%7E~&y=a/b:c#frag")
         );
         assert_eq!(
             strip_volatile(
@@ -136,6 +141,16 @@ mod tests {
             None
         );
         assert_eq!(strip_volatile("not a url"), None);
+        // Text that starts with a CDN URL is text: an edit after the URL
+        // must change the fingerprint.
+        assert_eq!(
+            strip_volatile("https://cdn.discordapp.com/a.png?ex=1 then words"),
+            None
+        );
+        assert_eq!(
+            strip_volatile("https://cdn.discordapp.com/a.png?ex=1\n"),
+            None
+        );
         assert_eq!(
             url_key("https://cdn.discordapp.com/x.png"),
             "https://cdn.discordapp.com/x.png"
