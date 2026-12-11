@@ -1,0 +1,29 @@
+[package]
+name = "ostrakon-format"
+description = "The ostrakon archive format: append-only, content-addressed, century-durable bundles of verbatim JSON records."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["encoding", "filesystem"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_jcs.workspace = true
+zstd.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+jiff.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
