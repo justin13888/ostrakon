@@ -107,10 +107,7 @@ pub fn spawn(
             let rep = ChanReporter(tx.clone());
             let res: anyhow::Result<String> = (|| match kind {
                 JobKind::Discover => {
-                    let opts = engine::discover::DiscoverOptions {
-                        guild_channels: true,
-                        only_guilds: vec![],
-                    };
+                    let opts = engine::discover::DiscoverOptions::default();
                     let r = with_client(&ws, &net, &tx, |c| {
                         engine::discover::discover(&ws, c, &opts, &rep)
                     })?;

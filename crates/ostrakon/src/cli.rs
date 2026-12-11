@@ -87,11 +87,12 @@ pub enum Cmd {
     },
     /// Fetch identity, DMs, friends, servers and their channels.
     Discover {
-        /// Skip listing server channels.
-        #[arg(long)]
-        no_guild_channels: bool,
-        /// Only these servers.
-        #[arg(long = "guild")]
+        /// Also list servers and their channels (outside the supported scope:
+        /// ostrakon archives and deletes DMs and group DMs).
+        #[arg(long, hide = true)]
+        servers: bool,
+        /// Only these servers (with --servers).
+        #[arg(long = "guild", hide = true)]
         guilds: Vec<Snowflake>,
     },
     /// List known channels.
@@ -103,11 +104,11 @@ pub enum Cmd {
         /// All DMs and group DMs.
         #[arg(long)]
         all_dms: bool,
-        /// Every readable channel of these servers.
-        #[arg(long = "guild")]
+        /// Every readable channel of these servers (outside the supported scope).
+        #[arg(long = "guild", hide = true)]
         guilds: Vec<Snowflake>,
         /// Only your own messages in this server or DM channel, via search.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         mine_in: Option<Snowflake>,
         /// Re-page whole channels to capture edits and deletions.
         #[arg(long)]
@@ -177,8 +178,9 @@ pub enum Cmd {
         /// Skip the confirmation prompt.
         #[arg(long, requires = "execute")]
         yes: bool,
-        /// Allow deleting others' messages where you have Manage Messages.
-        #[arg(long)]
+        /// Allow deleting others' messages where you have Manage Messages
+        /// (server channels only, which are outside the supported scope).
+        #[arg(long, hide = true)]
         allow_moderation_deletes: bool,
     },
     /// Verify every bundle's checksums and records.
@@ -327,12 +329,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("{id}");
             }
         },
-        Cmd::Discover {
-            no_guild_channels,
-            guilds,
-        } => {
+        Cmd::Discover { servers, guilds } => {
             let opts = engine::discover::DiscoverOptions {
-                guild_channels: !no_guild_channels,
+                servers,
+                guild_channels: servers,
                 only_guilds: guilds,
             };
             let r = with_client(&ws, &net, |c| {
@@ -636,29 +636,6 @@ fn probe(c: &Client) -> anyhow::Result<()> {
     )?;
     println!("OK   /users/@me/channels  ({} channels)", dms.len());
     get_status(c, "/users/@me/relationships", "/users/@me/relationships");
-    let guilds: Vec<serde_json::Value> = c.get_json(
-        "/users/@me/guilds?limit=1",
-        "/users/@me/guilds",
-        ostrakon_discord::client::Class::Read,
-    )?;
-    println!("OK   /users/@me/guilds");
-    if let Some(g) = guilds
-        .first()
-        .and_then(|g| g.get("id"))
-        .and_then(|v| v.as_str())
-    {
-        get_status(c, &format!("/guilds/{g}"), "/guilds/{guild_id}");
-        get_status(
-            c,
-            &format!("/users/@me/guilds/{g}/member"),
-            "/users/@me/guilds/{guild_id}/member",
-        );
-        get_status(
-            c,
-            &format!("/guilds/{g}/channels"),
-            "/guilds/{guild_id}/channels",
-        );
-    }
     if let Some(d) = dms
         .first()
         .and_then(|d| d.get("id"))

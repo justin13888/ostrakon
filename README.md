@@ -2,8 +2,8 @@
 
 Archive your Discord account so it can still be read a century from now, then
 delete what you choose. ostrakon keeps incremental, idempotent archives of your
-DMs, group DMs, servers, threads, attachments, reactions, edits and the people
-you talk to. It reads them through Discord's **live API** with a deliberately
+DMs and group DMs, with their attachments, reactions, edits and the people you
+talk to. Servers are out of scope. It reads them through Discord's **live API** with a deliberately
 slow, single-request-at-a-time client. Once your messages are safely archived,
 you can see which are still on Discord and delete them selectively.
 
@@ -36,7 +36,7 @@ cargo install --path crates/ostrakon --locked
 ```sh
 ostrakon login                 # hidden prompt → OS keyring (or set DISCORD_TOKEN)
 ostrakon probe                 # read-only, ~10 requests: is every endpoint reachable?
-ostrakon discover              # you, DMs, friends, servers, channels
+ostrakon discover              # you, your DMs and group DMs, friends
 ostrakon                       # the TUI (same as `ostrakon tui`)
 ```
 
@@ -55,7 +55,7 @@ In the TUI:
 The same operations are available as commands:
 
 ```sh
-ostrakon fetch --all-dms                      # or channel ids, --guild ID, --mine-in GUILD
+ostrakon fetch --all-dms                      # or channel ids
 ostrakon fetch --refresh 123456789            # re-page to capture edits and deletions
 ostrakon people                               # friends' profiles, avatars, banners
 ostrakon select archive --channel 123 [--mine] [--media] [--text "…"]
@@ -78,7 +78,7 @@ Run `ostrakon --help` for everything, including `gaps`, `stats`, `reindex`,
 |---|---|
 | Messages | All revisions you have observed (edits become new revisions), with Discord's original JSON byte for byte. |
 | Media | Attachments, Discord-hosted embed images and video, stickers, custom reaction emoji, avatars and banners, stored by SHA-256. |
-| Context | Channels, servers (with roles), your membership, relationships, user profiles, and, with `--reactions`, who reacted with what. |
+| Context | Conversations, relationships, user profiles, and, with `--reactions`, who reacted with what. |
 | Audit | Every deletion (intent and result) and every "no longer on Discord" observation. |
 
 ## Deletion safety

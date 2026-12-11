@@ -27,6 +27,8 @@ pub struct DiscoverReport {
 /// Options.
 #[derive(Debug, Clone, Default)]
 pub struct DiscoverOptions {
+    /// Also list servers (outside the supported scope; off by default).
+    pub servers: bool,
     /// Also list guild channels (one or two requests per guild).
     pub guild_channels: bool,
     /// Only these guilds (empty = all).
@@ -62,6 +64,9 @@ pub fn discover(
     rep.log(format!("{} relationships", out.relationships));
     sink.checkpoint()?;
 
+    if !opts.servers {
+        return Ok(out);
+    }
     let guilds = cap.guilds(&mut sink)?;
     out.guilds = guilds.len();
     rep.log(format!("{} servers", out.guilds));
