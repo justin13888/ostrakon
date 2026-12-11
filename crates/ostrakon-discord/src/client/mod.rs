@@ -183,6 +183,25 @@ impl ClientError {
 /// Result alias.
 pub type Result<T, E = ClientError> = std::result::Result<T, E>;
 
+/// Response metadata of a CDN download, kept as provenance.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct DownloadMeta {
+    /// Status code.
+    pub status: u16,
+    /// `Content-Type`.
+    pub content_type: Option<String>,
+    /// `Date`, verbatim.
+    pub date: Option<String>,
+    /// `Content-Length`.
+    pub content_length: Option<u64>,
+    /// `Content-Disposition`, verbatim.
+    pub content_disposition: Option<String>,
+    /// `Last-Modified`, verbatim.
+    pub last_modified: Option<String>,
+    /// `ETag`, verbatim.
+    pub etag: Option<String>,
+}
+
 /// A buffered API response.
 #[derive(Debug, Clone)]
 pub struct ApiResponse {
@@ -698,7 +717,7 @@ impl Client {
         &self,
         url: &str,
         sink: impl FnOnce(&mut dyn Read) -> std::io::Result<R>,
-    ) -> Result<(R, Option<String>)> {
+    ) -> Result<(R, DownloadMeta)> {
         let mut st = self
             .state
             .lock()
@@ -758,17 +777,27 @@ impl Client {
                 },
             }
         };
-        let ct = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let h = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let meta = DownloadMeta {
+            status: resp.status().as_u16(),
+            content_type: h("content-type"),
+            date: h("date"),
+            content_length: h("content-length").and_then(|v| v.parse().ok()),
+            content_disposition: h("content-disposition"),
+            last_modified: h("last-modified"),
+            etag: h("etag"),
+        };
         let mut resp = resp;
         let out = sink(&mut resp).map_err(|e| ClientError::Transport {
             route: "cdn".into(),
             message: e.to_string(),
         })?;
-        Ok((out, ct))
+        Ok((out, meta))
     }
 }
 

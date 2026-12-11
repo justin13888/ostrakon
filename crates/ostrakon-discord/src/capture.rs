@@ -98,6 +98,10 @@ pub struct BlobFetched {
     pub filename: Option<String>,
     /// Role.
     pub role: BlobRole,
+    /// The CDN response's status and headers (absent in records captured
+    /// before 2026-12-12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<crate::client::DownloadMeta>,
 }
 
 /// Media options.
@@ -130,17 +134,44 @@ pub struct Capturer<'a> {
     blobs: &'a BlobStore,
     normalizer: DiscordNormalizer,
     account: std::cell::Cell<Option<Snowflake>>,
-    last: std::cell::RefCell<Option<ReqCtx>>,
+    tool: Option<String>,
     /// URLs whose download failed in this run (not retried on every page).
     failed: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
-/// What the last request was (recorded into `source`, FORMAT.md §5).
+/// The request that produced a record (FORMAT.md §5 `source`). Every
+/// envelope built from an API response takes the context of that exact
+/// request, so provenance can never come from a different request.
 #[derive(Debug, Clone)]
-struct ReqCtx {
+pub struct ReqCtx {
+    method: &'static str,
+    route: String,
     path: String,
     status: u16,
     date: Option<String>,
+    /// Every page's path, for records assembled from several requests.
+    pages: Vec<String>,
+}
+
+impl ReqCtx {
+    /// Combine the contexts of the pages one record was assembled from:
+    /// the first page's path, the last page's status and date, all paths.
+    fn merged(pages: &[ReqCtx]) -> Option<ReqCtx> {
+        let first = pages.first()?;
+        let last = pages.last()?;
+        Some(ReqCtx {
+            method: first.method,
+            route: first.route.clone(),
+            path: first.path.clone(),
+            status: last.status,
+            date: last.date.clone(),
+            pages: if pages.len() > 1 {
+                pages.iter().map(|p| p.path.clone()).collect()
+            } else {
+                Vec::new()
+            },
+        })
+    }
 }
 
 /// How completely a record's `data` represents the thing (FORMAT.md §5,
@@ -241,7 +272,7 @@ impl<'a> Capturer<'a> {
             blobs,
             normalizer: DiscordNormalizer,
             account: std::cell::Cell::new(None),
-            last: std::cell::RefCell::new(None),
+            tool: None,
             failed: std::cell::RefCell::new(std::collections::HashSet::new()),
         }
     }
@@ -250,6 +281,13 @@ impl<'a> Capturer<'a> {
     /// also set automatically by [`Capturer::me`]).
     pub fn with_account(self, account: Option<Snowflake>) -> Self {
         self.account.set(account);
+        self
+    }
+
+    /// Record the capturing tool build in every envelope's `source.tool`
+    /// (e.g. `ostrakon 0.1.0+3f2a9c1`).
+    pub fn with_tool(mut self, tool: impl Into<String>) -> Self {
+        self.tool = Some(tool.into());
         self
     }
 
@@ -262,21 +300,26 @@ impl<'a> Capturer<'a> {
         &self,
         method: &str,
         route: &str,
+        req: Option<&ReqCtx>,
         rep: Representation,
         extra: Option<(&str, &str)>,
     ) -> Value {
         let mut v = json!({"method": method, "route": route, "api": API_VERSION, "representation": rep.as_str()});
-        if let Some(ctx) = self.last.borrow().as_ref()
-            && method != "-"
-        {
+        if let Some(ctx) = req {
             v["path"] = json!(ctx.path);
             v["http_status"] = json!(ctx.status);
             if let Some(d) = &ctx.date {
                 v["date"] = json!(d);
             }
+            if !ctx.pages.is_empty() {
+                v["pages"] = json!(ctx.pages);
+            }
         }
         if let Some(a) = self.account.get() {
             v["account"] = json!(a.to_string());
+        }
+        if let Some(t) = &self.tool {
+            v["tool"] = json!(t);
         }
         if let Some((parent, pointer)) = extra {
             v["embedded_in"] = json!(parent);
@@ -292,14 +335,25 @@ impl<'a> Capturer<'a> {
         route: &str,
         class: Class,
         body: Option<&Value>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, ReqCtx)> {
+        let name = match method {
+            Method::GET => "GET",
+            Method::POST => "POST",
+            Method::PATCH => "PATCH",
+            Method::PUT => "PUT",
+            Method::DELETE => "DELETE",
+            _ => "OTHER",
+        };
         let r = self.client.api(method, path, route, class, body)?;
-        *self.last.borrow_mut() = Some(ReqCtx {
+        let ctx = ReqCtx {
+            method: name,
+            route: route.to_owned(),
             path: path.to_owned(),
             status: r.status,
             date: r.date,
-        });
-        Ok(r.body)
+            pages: Vec::new(),
+        };
+        Ok((r.body, ctx))
     }
 
     fn get_json<T: for<'de> Deserialize<'de>>(
@@ -307,8 +361,8 @@ impl<'a> Capturer<'a> {
         path: &str,
         route: &str,
         class: Class,
-    ) -> std::result::Result<(T, Box<RawValue>), ClientError> {
-        let body = match self.request(Method::GET, path, route, class, None) {
+    ) -> std::result::Result<(T, Box<RawValue>, ReqCtx), ClientError> {
+        let (body, ctx) = match self.request(Method::GET, path, route, class, None) {
             Ok(b) => b,
             Err(CaptureError::Client(e)) => return Err(e),
             Err(e) => {
@@ -325,7 +379,7 @@ impl<'a> Capturer<'a> {
         let text = String::from_utf8(body).map_err(|e| decode(e.to_string()))?;
         let raw = RawValue::from_string(text).map_err(|e| decode(e.to_string()))?;
         let t = serde_json::from_str(raw.get()).map_err(|e| decode(e.to_string()))?;
-        Ok((t, raw))
+        Ok((t, raw, ctx))
     }
 
     /// The client.
@@ -333,35 +387,24 @@ impl<'a> Capturer<'a> {
         self.client
     }
 
-    /// Build an envelope (full representation) with the discord normalizer.
+    /// Build an envelope (full representation) around the response of `req`.
     pub fn envelope(
         &self,
         record_type: &str,
         key: String,
-        method: &str,
-        route: &str,
+        req: &ReqCtx,
         data: Box<RawValue>,
     ) -> Result<Envelope> {
-        self.envelope_as(
-            record_type,
-            key,
-            method,
-            route,
-            Representation::Full,
-            None,
-            data,
-        )
+        self.envelope_as(record_type, key, req, Representation::Full, None, data)
     }
 
     /// Build an envelope with an explicit representation; `embedded` names
     /// the parent record key and JSON pointer for embedded sub-objects.
-    #[allow(clippy::too_many_arguments)]
     pub fn envelope_as(
         &self,
         record_type: &str,
         key: String,
-        method: &str,
-        route: &str,
+        req: &ReqCtx,
         rep: Representation,
         embedded: Option<(&str, &str)>,
         data: Box<RawValue>,
@@ -371,25 +414,18 @@ impl<'a> Capturer<'a> {
             record_type,
             key,
             Timestamp::now(),
-            self.source(method, route, rep, embedded),
+            self.source(req.method, &req.route, Some(req), rep, embedded),
             data,
         )?)
     }
 
     /// Record a whole wrapper response verbatim (`discord.response`), so
     /// fields around the extracted objects (totals, members, cursors) are kept.
-    fn emit_response(&self, route: &str, raw: Box<RawValue>, sink: &mut dyn Sink) -> Result<()> {
-        let path = self
-            .last
-            .borrow()
-            .as_ref()
-            .map(|c| c.path.clone())
-            .unwrap_or_else(|| route.to_owned());
+    fn emit_response(&self, req: &ReqCtx, raw: Box<RawValue>, sink: &mut dyn Sink) -> Result<()> {
         sink.emit(self.envelope(
             "discord.response",
-            format!("discord:response:{path}"),
-            "GET",
-            route,
+            format!("discord:response:{}", req.path),
+            req,
             raw,
         )?)
     }
@@ -407,34 +443,33 @@ impl<'a> Capturer<'a> {
             record_type,
             key,
             Timestamp::now(),
-            self.source("-", route, Representation::Full, None),
+            self.source("-", route, None, Representation::Full, None),
             data,
         )?)
     }
 
-    fn get_raw(&self, path: &str, route: &str, class: Class) -> Result<Box<RawValue>> {
-        let body = self.request(Method::GET, path, route, class, None)?;
-        raw_of(body, route)
+    fn get_raw(&self, path: &str, route: &str, class: Class) -> Result<(Box<RawValue>, ReqCtx)> {
+        let (body, ctx) = self.request(Method::GET, path, route, class, None)?;
+        Ok((raw_of(body, route)?, ctx))
     }
 
-    fn get_list(&self, path: &str, route: &str, class: Class) -> Result<Vec<Box<RawValue>>> {
-        let body = self.request(Method::GET, path, route, class, None)?;
-        split_list(&body, route)
+    fn get_list(
+        &self,
+        path: &str,
+        route: &str,
+        class: Class,
+    ) -> Result<(Vec<Box<RawValue>>, ReqCtx)> {
+        let (body, ctx) = self.request(Method::GET, path, route, class, None)?;
+        Ok((split_list(&body, route)?, ctx))
     }
 
     /// `GET /users/@me`.
     pub fn me(&self, sink: &mut dyn Sink) -> Result<UserView> {
         let route = "/users/@me";
-        let raw = self.get_raw(route, route, Class::Read)?;
+        let (raw, req) = self.get_raw(route, route, Class::Read)?;
         let me: UserView = view(&raw, route)?;
         self.account.set(Some(me.id));
-        sink.emit(self.envelope(
-            "discord.user",
-            format!("discord:user:{}", me.id),
-            "GET",
-            route,
-            raw,
-        )?)?;
+        sink.emit(self.envelope("discord.user", format!("discord:user:{}", me.id), &req, raw)?)?;
         Ok(me)
     }
 
@@ -442,13 +477,13 @@ impl<'a> Capturer<'a> {
     pub fn private_channels(&self, sink: &mut dyn Sink) -> Result<Vec<ChannelView>> {
         let route = "/users/@me/channels";
         let mut out = Vec::new();
-        for raw in self.get_list(route, route, Class::Read)? {
+        let (list, req) = self.get_list(route, route, Class::Read)?;
+        for raw in list {
             let c: ChannelView = view(&raw, route)?;
             sink.emit(self.envelope(
                 "discord.channel",
                 format!("discord:channel:{}", c.id),
-                "GET",
-                route,
+                &req,
                 raw,
             )?)?;
             out.push(c);
@@ -459,13 +494,12 @@ impl<'a> Capturer<'a> {
     /// `GET /channels/{id}` (e.g. closed DMs discovered from a data package).
     pub fn channel(&self, id: Snowflake, sink: &mut dyn Sink) -> Result<ChannelView> {
         let route = "/channels/{channel_id}";
-        let raw = self.get_raw(&format!("/channels/{id}"), route, Class::Read)?;
+        let (raw, req) = self.get_raw(&format!("/channels/{id}"), route, Class::Read)?;
         let c: ChannelView = view(&raw, route)?;
         sink.emit(self.envelope(
             "discord.channel",
             format!("discord:channel:{}", c.id),
-            "GET",
-            route,
+            &req,
             raw,
         )?)?;
         Ok(c)
@@ -478,13 +512,13 @@ impl<'a> Capturer<'a> {
     ) -> Result<Vec<crate::model::view::RelationshipView>> {
         let route = "/users/@me/relationships";
         let mut out = Vec::new();
-        for raw in self.get_list(route, route, Class::Read)? {
+        let (list, req) = self.get_list(route, route, Class::Read)?;
+        for raw in list {
             let r: crate::model::view::RelationshipView = view(&raw, route)?;
             sink.emit(self.envelope(
                 "discord.relationship",
                 relationship_key(self.account(), r.id),
-                "GET",
-                route,
+                &req,
                 raw,
             )?)?;
             out.push(r);
@@ -502,12 +536,12 @@ impl<'a> Capturer<'a> {
                 Some(a) => format!("{list_route}?limit=200&after={a}"),
                 None => format!("{list_route}?limit=200"),
             };
-            let page = self.get_list(&path, list_route, Class::Read)?;
+            let (page, page_req) = self.get_list(&path, list_route, Class::Read)?;
             let n = page.len();
             for raw in page {
                 let g: GuildView = view(&raw, list_route)?;
                 after = Some(after.map_or(g.id, |a| a.max(g.id)));
-                partial.push((g, raw));
+                partial.push((g, raw, page_req.clone()));
             }
             if n < 200 {
                 break;
@@ -515,26 +549,24 @@ impl<'a> Capturer<'a> {
         }
         let route = "/guilds/{guild_id}";
         let mut out = Vec::new();
-        for (g, partial_raw) in partial {
+        for (g, partial_raw, list_req) in partial {
             // The listing element carries viewer-specific fields (e.g.
             // `permissions`) that the full object lacks: keep it too.
             sink.emit(self.envelope_as(
                 "discord.guild",
                 format!("discord:guild:{}", g.id),
-                "GET",
-                list_route,
+                &list_req,
                 Representation::Partial,
                 None,
                 partial_raw,
             )?)?;
             match self.get_raw(&format!("/guilds/{}", g.id), route, Class::Read) {
-                Ok(raw) => {
+                Ok((raw, req)) => {
                     let full: GuildView = view(&raw, route)?;
                     sink.emit(self.envelope(
                         "discord.guild",
                         format!("discord:guild:{}", g.id),
-                        "GET",
-                        route,
+                        &req,
                         raw,
                     )?)?;
                     out.push(full);
@@ -557,7 +589,7 @@ impl<'a> Capturer<'a> {
         sink: &mut dyn Sink,
     ) -> Result<crate::model::view::MemberView> {
         let route = "/users/@me/guilds/{guild_id}/member";
-        let raw = self.get_raw(
+        let (raw, req) = self.get_raw(
             &format!("/users/@me/guilds/{guild}/member"),
             route,
             Class::Read,
@@ -566,8 +598,7 @@ impl<'a> Capturer<'a> {
         sink.emit(self.envelope(
             "discord.member",
             format!("discord:member:{guild}:{me}"),
-            "GET",
-            route,
+            &req,
             raw,
         )?)?;
         Ok(m)
@@ -581,13 +612,14 @@ impl<'a> Capturer<'a> {
     ) -> Result<Vec<ChannelView>> {
         let route = "/guilds/{guild_id}/channels";
         let mut out = Vec::new();
-        for raw in self.get_list(&format!("/guilds/{guild}/channels"), route, Class::Read)? {
+        let (list, req) =
+            self.get_list(&format!("/guilds/{guild}/channels"), route, Class::Read)?;
+        for raw in list {
             let c: ChannelView = view(&raw, route)?;
             sink.emit(self.envelope(
                 "discord.channel",
                 format!("discord:channel:{}", c.id),
-                "GET",
-                route,
+                &req,
                 raw,
             )?)?;
             out.push(c);
@@ -622,13 +654,13 @@ impl<'a> Capturer<'a> {
                     Some(b) => format!("{path}?limit=100&before={b}"),
                     None => format!("{path}?limit=100"),
                 };
-                let (page, whole): (ThreadListResponse, _) =
+                let (page, whole, req): (ThreadListResponse, _, _) =
                     match self.get_json(&p, route, Class::Read) {
                         Ok(p) => p,
                         Err(e) if matches!(e.status(), Some(403 | 404)) => break,
                         Err(e) => return Err(e.into()),
                     };
-                self.emit_response(route, whole, sink)?;
+                self.emit_response(&req, whole, sink)?;
                 let mut last = None;
                 for raw in page.threads {
                     let t: ChannelView = view(&raw, route)?;
@@ -641,8 +673,7 @@ impl<'a> Capturer<'a> {
                     sink.emit(self.envelope(
                         "discord.channel",
                         format!("discord:channel:{}", t.id),
-                        "GET",
-                        route,
+                        &req,
                         raw,
                     )?)?;
                     out.push(t);
@@ -672,21 +703,20 @@ impl<'a> Capturer<'a> {
             let path = format!(
                 "/channels/{channel}/threads/search?archived=false&sort_by=last_message_time&sort_order=desc&limit=25&offset={offset}"
             );
-            let (page, whole): (ThreadListResponse, _) =
+            let (page, whole, req): (ThreadListResponse, _, _) =
                 match self.get_json(&path, route, Class::Read) {
                     Ok(p) => p,
                     Err(e) if matches!(e.status(), Some(403 | 404)) => break,
                     Err(e) => return Err(e.into()),
                 };
-            self.emit_response(route, whole, sink)?;
+            self.emit_response(&req, whole, sink)?;
             let n = page.threads.len();
             for raw in page.threads {
                 let t: ChannelView = view(&raw, route)?;
                 sink.emit(self.envelope(
                     "discord.channel",
                     format!("discord:channel:{}", t.id),
-                    "GET",
-                    route,
+                    &req,
                     raw,
                 )?)?;
                 out.push(t);
@@ -714,12 +744,13 @@ impl<'a> Capturer<'a> {
         };
         let mut messages = Vec::new();
         let mut reaction_emoji = Vec::new();
-        for raw in self.get_list(&path, route, Class::Read)? {
+        let (list, req) = self.get_list(&path, route, Class::Read)?;
+        for raw in list {
             let m: MessageView = view(&raw, route)?;
             let thread = embedded_thread(&raw, route)?;
             let emojis = reaction_emojis(&raw, route)?;
             let key = format!("discord:message:{}:{}", m.channel_id, m.id);
-            sink.emit(self.envelope("discord.message", key.clone(), "GET", route, raw)?)?;
+            sink.emit(self.envelope("discord.message", key.clone(), &req, raw)?)?;
             if let Some(t) = thread {
                 // A thread started from this message: Discord embeds the
                 // thread channel object; record those bytes as a channel.
@@ -727,8 +758,7 @@ impl<'a> Capturer<'a> {
                 sink.emit(self.envelope_as(
                     "discord.channel",
                     format!("discord:channel:{}", tv.id),
-                    "GET",
-                    route,
+                    &req,
                     Representation::Embedded,
                     Some((&key, "/thread")),
                     t,
@@ -752,7 +782,7 @@ impl<'a> Capturer<'a> {
         sink: &mut dyn Sink,
     ) -> Result<bool> {
         let route = "/channels/{channel_id}/messages";
-        let list = match self.get_list(
+        let (list, req) = match self.get_list(
             &format!("/channels/{channel}/messages?around={message}&limit=1"),
             route,
             Class::Read,
@@ -767,8 +797,7 @@ impl<'a> Capturer<'a> {
                 sink.emit(self.envelope(
                     "discord.message",
                     format!("discord:message:{channel}:{message}"),
-                    "GET",
-                    route,
+                    &req,
                     raw,
                 )?)?;
                 return Ok(true);
@@ -806,8 +835,9 @@ impl<'a> Capturer<'a> {
             if let Some(m) = max_id {
                 path.push_str(&format!("&max_id={m}"));
             }
-            let (resp, whole): (SearchResponse, _) = self.get_json(&path, route, Class::Search)?;
-            self.emit_response(route, whole, sink)?;
+            let (resp, whole, req): (SearchResponse, _, _) =
+                self.get_json(&path, route, Class::Search)?;
+            self.emit_response(&req, whole, sink)?;
             let mut page = Vec::new();
             for group in resp.messages {
                 for raw in group {
@@ -818,8 +848,7 @@ impl<'a> Capturer<'a> {
                     sink.emit(self.envelope_as(
                         "discord.message",
                         format!("discord:message:{}:{}", m.channel_id, m.id),
-                        "GET",
-                        route,
+                        &req,
                         Representation::SearchHit,
                         None,
                         raw,
@@ -832,8 +861,7 @@ impl<'a> Capturer<'a> {
                 sink.emit(self.envelope_as(
                     "discord.channel",
                     format!("discord:channel:{}", t.id),
-                    "GET",
-                    route,
+                    &req,
                     Representation::SearchHit,
                     None,
                     raw,
@@ -867,6 +895,7 @@ impl<'a> Capturer<'a> {
             let mut users: Vec<Box<RawValue>> = Vec::new();
             let mut after: Option<Snowflake> = None;
             let mut complete = true;
+            let mut pages: Vec<ReqCtx> = Vec::new();
             loop {
                 let mut path = format!(
                     "/channels/{channel}/messages/{message}/reactions/{seg}?limit=100&type={}",
@@ -876,7 +905,10 @@ impl<'a> Capturer<'a> {
                     path.push_str(&format!("&after={a}"));
                 }
                 let page = match self.get_list(&path, route, Class::Read) {
-                    Ok(p) => p,
+                    Ok((p, req)) => {
+                        pages.push(req);
+                        p
+                    },
                     Err(CaptureError::Client(e)) if matches!(e.status(), Some(400 | 403 | 404)) => {
                         // A failure after the first page leaves the list partial.
                         complete = after.is_none() && users.is_empty();
@@ -894,6 +926,9 @@ impl<'a> Capturer<'a> {
                     break;
                 }
             }
+            let Some(req) = ReqCtx::merged(&pages) else {
+                continue;
+            };
             if users.is_empty() {
                 continue;
             }
@@ -913,7 +948,7 @@ impl<'a> Capturer<'a> {
                 "discord:reaction_users:{channel}:{message}:{ident}{}",
                 if burst { ":burst" } else { "" }
             );
-            sink.emit(self.envelope("discord.reaction_users", key, "GET", route, raw)?)?;
+            sink.emit(self.envelope("discord.reaction_users", key, &req, raw)?)?;
         }
         Ok(())
     }
@@ -926,12 +961,11 @@ impl<'a> Capturer<'a> {
             route,
             Class::Read,
         ) {
-            Ok(raw) => {
+            Ok((raw, req)) => {
                 sink.emit(self.envelope(
                     "discord.user_profile",
                     user_profile_key(self.account(), user),
-                    "GET",
-                    route,
+                    &req,
                     raw,
                 )?)?;
                 Ok(true)
@@ -975,7 +1009,7 @@ impl<'a> Capturer<'a> {
             refreshed_urls: Vec<Refreshed>,
         }
         let route = "/attachments/refresh-urls";
-        let body = self.request(
+        let (body, _) = self.request(
             Method::POST,
             route,
             route,
@@ -1026,15 +1060,15 @@ impl<'a> Capturer<'a> {
             self.client
                 .download(u, |r| blobs.put_reader(r).map_err(std::io::Error::other))
         };
-        let (stored, ct, fetched_url) = match attempt(url) {
-            Ok((s, ct)) => (s, ct, url.to_owned()),
+        let (stored, meta, fetched_url) = match attempt(url) {
+            Ok((s, meta)) => (s, meta, url.to_owned()),
             Err(e) if matches!(e.status(), Some(403 | 404)) && role == BlobRole::Attachment => {
                 let refreshed = self.refresh_urls(&[url.to_owned()])?;
                 let Some((_, fresh)) = refreshed.into_iter().next() else {
                     return Err(e.into());
                 };
-                let (s, ct) = attempt(&fresh)?;
-                (s, ct, fresh)
+                let (s, meta) = attempt(&fresh)?;
+                (s, meta, fresh)
             },
             Err(e) => return Err(e.into()),
         };
@@ -1043,11 +1077,27 @@ impl<'a> Capturer<'a> {
             url_key: key.clone(),
             sha256: stored.sha256.clone(),
             size: stored.size,
-            content_type: ct,
+            content_type: meta.content_type.clone(),
             filename: filename.map(str::to_owned),
             role,
+            http: Some(meta.clone()),
         };
-        sink.emit(self.authored("blob.fetched", format!("blob:{key}"), "cdn", &data)?)?;
+        let req = ReqCtx {
+            method: "GET",
+            route: "cdn".into(),
+            path: key.clone(),
+            status: meta.status,
+            date: meta.date,
+            pages: Vec::new(),
+        };
+        sink.emit(Envelope::from_value(
+            &self.normalizer,
+            "blob.fetched",
+            format!("blob:{key}"),
+            Timestamp::now(),
+            self.source("GET", "cdn", Some(&req), Representation::Full, None),
+            &data,
+        )?)?;
         Ok(Some(stored.sha256))
     }
 

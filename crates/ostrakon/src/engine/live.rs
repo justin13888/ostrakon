@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use ostrakon_discord::Snowflake;
-use ostrakon_discord::capture::Capturer;
 use ostrakon_discord::capture::Cursor;
 use ostrakon_discord::capture::Sink;
 use ostrakon_discord::client::Client;
@@ -31,7 +30,7 @@ pub fn check_live(
     ids: &[Snowflake],
     rep: &dyn Reporter,
 ) -> anyhow::Result<LiveReport> {
-    let cap = Capturer::new(client, ws.repo.blobs()).with_account(ws.me()?);
+    let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let mut by_channel: BTreeMap<Snowflake, Vec<Snowflake>> = BTreeMap::new();
     for id in ids {
         if let Some(m) = ws.index.message(*id)? {

@@ -1,6 +1,5 @@
 //! Capture the people you talk to: profiles, avatars, banners.
 
-use ostrakon_discord::capture::Capturer;
 use ostrakon_discord::client::Client;
 use ostrakon_discord::model::view::UserView;
 
@@ -9,7 +8,7 @@ use super::Workspace;
 
 /// Fetch profile + assets for every friend / DM partner / group-DM member.
 pub fn fetch_people(ws: &Workspace, client: &Client, rep: &dyn Reporter) -> anyhow::Result<u64> {
-    let cap = Capturer::new(client, ws.repo.blobs()).with_account(ws.me()?);
+    let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let people = ws.index.people()?;
     let me = ws.me()?;
     let mut sink = ws.sink()?;

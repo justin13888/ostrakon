@@ -42,7 +42,7 @@ pub fn discover(
     opts: &DiscoverOptions,
     rep: &dyn Reporter,
 ) -> anyhow::Result<DiscoverReport> {
-    let cap = Capturer::new(client, ws.repo.blobs());
+    let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let mut sink = ws.sink()?;
     let mut out = DiscoverReport::default();
     let me = cap.me(&mut sink)?;

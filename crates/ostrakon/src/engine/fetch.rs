@@ -204,7 +204,7 @@ pub fn fetch_channels(
     opts: &FetchOptions,
     rep: &dyn Reporter,
 ) -> anyhow::Result<FetchReport> {
-    let cap = Capturer::new(client, ws.repo.blobs()).with_account(ws.me()?);
+    let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let mut out = FetchReport::default();
     let mut queue: Vec<Snowflake> = channels.to_vec();
     let mut visited = std::collections::HashSet::new();
@@ -304,7 +304,7 @@ pub fn fetch_mine(
     let me = ws
         .me()?
         .ok_or_else(|| anyhow::anyhow!("run `discover` first"))?;
-    let cap = Capturer::new(client, ws.repo.blobs()).with_account(ws.me()?);
+    let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let mut sink = ws.sink()?;
     let mut found = Vec::new();
     cap.search_author(scope, me, &mut sink, &mut |page| {
@@ -370,7 +370,7 @@ pub fn retry_media(
     channels: &[Snowflake],
     rep: &dyn Reporter,
 ) -> anyhow::Result<(u64, u64)> {
-    let cap = Capturer::new(client, ws.repo.blobs()).with_account(ws.me()?);
+    let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let ids = ws.index.messages_missing_media(channels)?;
     rep.log(format!(
         "{} messages have media that was never downloaded",

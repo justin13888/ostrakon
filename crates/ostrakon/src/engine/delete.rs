@@ -239,7 +239,7 @@ pub fn execute(
     rep: &dyn Reporter,
 ) -> anyhow::Result<DeleteReport> {
     let repo = ws.repo.clone();
-    let cap = Capturer::new(client, repo.blobs()).with_account(ws.me()?);
+    let cap = super::capturer(ws, client, repo.blobs())?;
     let mut sealer = ws.second_handle()?;
     let mut out = DeleteReport::default();
     let mut shards: BTreeMap<Snowflake, Vec<Snowflake>> = BTreeMap::new();

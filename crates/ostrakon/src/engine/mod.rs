@@ -106,3 +106,23 @@ pub fn record_usage(ws: &Workspace, client: &Client) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// The capturing build, recorded in every captured record's `source.tool`:
+/// `ostrakon <version>+<git commit>` (`-dirty` = uncommitted changes).
+pub fn tool_id() -> String {
+    match option_env!("OSTRAKON_GIT_COMMIT") {
+        Some(c) => format!("ostrakon {}+{c}", env!("CARGO_PKG_VERSION")),
+        None => format!("ostrakon {}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+/// A capturer for this workspace: records the account and the tool build.
+pub fn capturer<'a>(
+    ws: &Workspace,
+    client: &'a ostrakon_discord::client::Client,
+    blobs: &'a ostrakon_format::blob::BlobStore,
+) -> anyhow::Result<ostrakon_discord::capture::Capturer<'a>> {
+    Ok(ostrakon_discord::capture::Capturer::new(client, blobs)
+        .with_account(ws.me()?)
+        .with_tool(tool_id()))
+}

@@ -5,7 +5,6 @@ use std::fs::File;
 use std::path::Path;
 
 use ostrakon_discord::Snowflake;
-use ostrakon_discord::capture::Capturer;
 use ostrakon_discord::client::Client;
 
 use super::Reporter;
@@ -134,7 +133,7 @@ pub fn import_package(
     let text = std::fs::read_to_string(&idx_path)
         .map_err(|e| anyhow::anyhow!("{}: {e}", idx_path.display()))?;
     let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text)?;
-    let cap = Capturer::new(client, ws.repo.blobs()).with_account(ws.me()?);
+    let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let mut sink = ws.sink()?;
     let mut n = 0;
     let ids: Vec<Snowflake> = map.keys().filter_map(|k| k.parse().ok()).collect();
