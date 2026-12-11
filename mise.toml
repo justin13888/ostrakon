@@ -1,0 +1,30 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+[tools]
+hk = "latest"
+pkl = "latest"
+
+[tasks.build]
+run = "scripts/capped.sh cargo build -j4 --workspace"
+
+[tasks.test]
+description = "All tests, under a memory cap"
+run = "scripts/capped.sh cargo test -j4 --workspace"
+
+[tasks.scale]
+description = "200k-message scale test under a 1.5 GB cap (release)"
+run = [
+  "CAP_MEM=8G scripts/capped.sh cargo test -j4 --release -p ostrakon --test scale --no-run",
+  "CAP_MEM=1500M scripts/capped.sh cargo test -j4 --release -p ostrakon --test scale -- --ignored --nocapture",
+]
+
+[tasks.lint]
+run = "scripts/capped.sh cargo clippy -j4 --workspace --all-targets --all-features -- -D warnings"
+
+[tasks.format]
+run = "cargo fmt --all"
+
+[tasks.format-check]
+run = "cargo fmt --all -- --check"
+
+[tasks.verify]
+depends = ["format-check", "lint", "test"]

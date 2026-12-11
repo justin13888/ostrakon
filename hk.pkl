@@ -1,0 +1,22 @@
+amends "package://github.com/jdx/hk/releases/download/v1.48.0/hk@1.48.0#/Config.pkl"
+
+hooks {
+    ["pre-commit"] {
+        fix = true
+        stage = true
+        steps {
+            ["cargo-fmt"] {
+                glob = "**/*.rs"
+                fix = "cargo fmt --all"
+            }
+        }
+    }
+    ["pre-push"] {
+        steps {
+            ["verify"] {
+                glob = "**/*"
+                check = "mise run verify"
+            }
+        }
+    }
+}
