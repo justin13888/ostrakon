@@ -727,6 +727,10 @@ pub enum MessageType {
     GuildIncidentReportFalseAlarm = 39,
     PurchaseNotification = 44,
     PollResult = 46,
+    /// Observed live as the first message of new DMs and group DMs (2026),
+    /// with empty content and no embeds; undocumented. Named by number until
+    /// Discord documents it, and never deleted (unknown deletability).
+    Undocumented67 = 67,
 }
 
 #[derive(Debug, Deserialize)]

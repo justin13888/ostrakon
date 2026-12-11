@@ -115,6 +115,11 @@ mod tests {
             deletability(1, 1, 200, 1, false),
             Deletability::NotDeletableUnknownType
         );
+        // Undocumented 67 (first message of a DM): parsed, but never deleted.
+        assert_eq!(
+            deletability(1, 1, 67, 1, false),
+            Deletability::NotDeletableUnknownType
+        );
         assert_eq!(
             deletability(1, 2, 19, 0, true),
             Deletability::OthersViaManageMessages
