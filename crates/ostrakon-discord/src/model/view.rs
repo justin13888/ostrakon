@@ -355,6 +355,18 @@ pub struct MessageView {
     pub thread: Option<ChannelView>,
 }
 
+impl MessageView {
+    /// The message this one replies to or forwards (`message_reference.message_id`).
+    pub fn reference_id(&self) -> Option<Snowflake> {
+        self.message_reference
+            .as_ref()?
+            .get("message_id")?
+            .as_str()?
+            .parse()
+            .ok()
+    }
+}
+
 /// A relationship (friend, blocked, request).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RelationshipView {

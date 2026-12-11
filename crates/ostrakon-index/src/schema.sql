@@ -38,8 +38,10 @@ CREATE TABLE IF NOT EXISTS messages (
   n_media INTEGER NOT NULL, revisions INTEGER NOT NULL DEFAULT 1,
   record_id INTEGER NOT NULL,            -- latest revision
   sealed_any INTEGER NOT NULL DEFAULT 0, -- some revision is sealed
-  pending INTEGER NOT NULL DEFAULT 1     -- latest revision is not sealed
+  pending INTEGER NOT NULL DEFAULT 1,    -- latest revision is not sealed
+  ref_id INTEGER                         -- message replied to / forwarded
 );
+CREATE INDEX IF NOT EXISTS messages_ref ON messages (ref_id) WHERE ref_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS messages_channel ON messages (channel_id, id);
 CREATE INDEX IF NOT EXISTS messages_author ON messages (author_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5 (content, content = 'messages', content_rowid = 'id');

@@ -105,6 +105,8 @@ pub struct MessageRow {
     pub live: Option<bool>,
     /// Deletion state.
     pub deletion: Option<String>,
+    /// The message this one replies to or forwards.
+    pub ref_id: Option<Snowflake>,
 }
 
 /// A blob attached to a message.
@@ -228,9 +230,19 @@ fn filter_sql(f: &MessageFilter, args: &mut Vec<SqlValue>) -> String {
 }
 
 const MSG_COLS: &str = "m.id, m.channel_id, m.author_id, COALESCE(u.global_name, u.username, ''), m.kind, m.ts, m.content, m.edited,
-    m.n_attach, m.n_media, m.revisions, m.sealed_any, m.pending, COALESCE(k.archive, 0), COALESCE(k.del, 0), l.live, d.state";
+    m.n_attach, m.n_media, m.revisions, m.sealed_any, m.pending, COALESCE(k.archive, 0), COALESCE(k.del, 0), l.live, d.state, m.ref_id";
 const MSG_JOINS: &str = "FROM messages m LEFT JOIN users u ON u.id = m.author_id LEFT JOIN marks k ON k.message_id = m.id
     LEFT JOIN liveness l ON l.message_id = m.id LEFT JOIN deletions d ON d.message_id = m.id";
+
+impl Index {
+    /// Messages that reply to (or forward) `id`.
+    pub fn referrers(&self, id: Snowflake) -> Result<Vec<MessageRow>> {
+        let sql = format!("SELECT {MSG_COLS} {MSG_JOINS} WHERE m.ref_id = ?1 ORDER BY m.id");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map([sid(id.0)], msg_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
 
 fn msg_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
@@ -251,6 +263,7 @@ fn msg_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         mark_delete: r.get::<_, i64>(14)? != 0,
         live: r.get::<_, Option<i64>>(15)?.map(|v| v != 0),
         deletion: r.get(16)?,
+        ref_id: r.get::<_, Option<i64>>(17)?.map(uid),
     })
 }
 

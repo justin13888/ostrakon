@@ -315,14 +315,15 @@ impl Index {
         }
         let n_media = refs.iter().filter(|r| r.role.is_message_scoped()).count();
         self.conn.execute(
-            "INSERT INTO messages (id, channel_id, author_id, kind, ts, content, edited, n_attach, n_media, record_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO messages (id, channel_id, author_id, kind, ts, content, edited, n_attach, n_media, record_id, ref_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (id) DO UPDATE SET channel_id = excluded.channel_id, author_id = excluded.author_id, kind = excluded.kind,
                ts = excluded.ts, content = excluded.content, edited = excluded.edited, n_attach = excluded.n_attach,
-               n_media = excluded.n_media, record_id = excluded.record_id",
+               n_media = excluded.n_media, record_id = excluded.record_id, ref_id = excluded.ref_id",
             params![
                 mid, sid(m.channel_id.0), sid(m.author.id.0), m.kind, m.timestamp, m.content,
-                i64::from(m.edited_timestamp.is_some()), m.attachments.len() as i64, n_media as i64, id
+                i64::from(m.edited_timestamp.is_some()), m.attachments.len() as i64, n_media as i64, id,
+                m.reference_id().map(|r| sid(r.0))
             ],
         )?;
         self.conn.execute(
