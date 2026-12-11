@@ -1,0 +1,32 @@
+[package]
+name = "ostrakon-discord"
+description = "Discord platform support for ostrakon: strict API models, a conservative rate-limited client, and capture pipelines."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+ostrakon-format.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_repr.workspace = true
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+jiff.workspace = true
+reqwest.workspace = true
+url.workspace = true
+rand.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
