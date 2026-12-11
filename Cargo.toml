@@ -1,0 +1,72 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+authors = ["Justin Chung"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/justin13888/ostrakon"
+keywords = ["archive", "discord", "backup", "tui"]
+categories = ["command-line-utilities"]
+
+[workspace.dependencies]
+ostrakon-format = { path = "crates/ostrakon-format", version = "0.1.0" }
+ostrakon-discord = { path = "crates/ostrakon-discord", version = "0.1.0" }
+ostrakon-index = { path = "crates/ostrakon-index", version = "0.1.0" }
+
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value", "arbitrary_precision"] }
+serde_repr = "0.1.21"
+serde_path_to_error = "0.1.20"
+serde_jcs = "0.4.0"
+zstd = "0.14.5"
+sha2 = "0.11.3"
+hex = "0.4.3"
+thiserror = "2.0.21"
+jiff = { version = "1.1.0", features = ["serde"] }
+ulid = "3.0.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "multipart", "rustls"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+ratatui = "0.30.2"
+crossterm = "0.29.0"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+keyring = { version = "3.6.3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust", "apple-native", "windows-native"] }
+karet-fileview = { version = "0.8.0", features = ["images"] }
+open = "5.4.5"
+rand = "0.10.4"
+url = "2.5.9"
+tempfile = "3.27.0"
+wiremock = "0.6.5"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+proptest = "1.12.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+anyhow = "1.0.105"
+ctrlc = "3.5.4"
+tar = "0.4.45"
+arrow = { version = "60.2.0", default-features = false }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
