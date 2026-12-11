@@ -338,3 +338,37 @@ fn deletion_keeps_reply_chains_and_handles_races() -> R {
     assert!(engine::maintenance::verify(&ws, true, &q)?.is_empty());
     Ok(())
 }
+
+/// Media that was never downloaded is found and fetched by `retry_media`,
+/// without re-paging messages; a second retry has nothing left to do.
+#[test]
+fn retry_media_fetches_what_is_missing() -> R {
+    let (_rt, server, _state) = start()?;
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::open(&dir.path().join("archive"))?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    let client = Client::new(cfg)?;
+    let q = Quiet;
+    engine::discover::discover(&ws, &client, &Default::default(), &q)?;
+    let no_media = engine::fetch::FetchOptions {
+        fetch_media: false,
+        ..Default::default()
+    };
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &no_media, &q)?;
+    assert_eq!(
+        ws.index.messages_missing_media(&[Snowflake(DM)])?,
+        vec![Snowflake(30)]
+    );
+    let (n, failed) = engine::fetch::retry_media(&ws, &client, &[Snowflake(DM)], &q)?;
+    assert_eq!((n, failed), (1, 0));
+    assert!(
+        ws.index
+            .messages_missing_media(&[Snowflake(DM)])?
+            .is_empty()
+    );
+    let (n, _) = engine::fetch::retry_media(&ws, &client, &[Snowflake(DM)], &q)?;
+    assert_eq!(n, 0);
+    Ok(())
+}

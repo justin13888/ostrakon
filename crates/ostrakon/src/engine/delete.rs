@@ -4,12 +4,10 @@ use std::collections::BTreeMap;
 
 use ostrakon_discord::Snowflake;
 use ostrakon_discord::capture::Capturer;
-use ostrakon_discord::capture::MediaOptions;
 use ostrakon_discord::capture::Sink;
 use ostrakon_discord::client::Client;
 use ostrakon_discord::model::deletability::Deletability;
 use ostrakon_discord::model::deletability::deletability;
-use ostrakon_discord::model::view::MessageView;
 use ostrakon_discord::model::view::channel_type;
 use ostrakon_index::Mark;
 use ostrakon_index::MessageRow;
@@ -20,6 +18,7 @@ use super::Workspace;
 use super::commit::commit_scoped;
 use super::fetch::FetchOptions;
 use super::fetch::fetch_channel;
+use super::fetch::fetch_missing_media;
 use super::live::check_live;
 
 /// Why a message is (not) eligible.
@@ -350,36 +349,6 @@ fn archive_context(ws: &Workspace, targets: &[Snowflake]) -> anyhow::Result<u64>
     }
     ws.index.set_mark(&mark, Mark::Archive, true)?;
     Ok(replies)
-}
-
-/// Download media of `targets` that was never fetched.
-fn fetch_missing_media(
-    ws: &Workspace,
-    cap: &Capturer<'_>,
-    targets: &[Snowflake],
-    rep: &dyn Reporter,
-) -> anyhow::Result<()> {
-    let mut sink = ws.sink()?;
-    for id in targets {
-        let Some(m) = ws.index.message(*id)? else {
-            continue;
-        };
-        let missing = ws.index.message_blobs(m.id)?.into_iter().any(|b| {
-            b.role != "avatar" && ws.index.blob_by_key(&b.url_key).ok().flatten().is_none()
-        });
-        if !missing {
-            continue;
-        }
-        let key = format!("discord:message:{}:{}", m.channel_id, m.id);
-        if let Some(env) = ws.index.latest("discord.message", &key)? {
-            let view: MessageView = env.data_as()?;
-            for w in cap.message_media(&view, MediaOptions::default(), &mut sink)? {
-                rep.log(format!("  warning: {w}"));
-            }
-        }
-    }
-    sink.checkpoint()?;
-    Ok(())
 }
 
 fn delete_one(

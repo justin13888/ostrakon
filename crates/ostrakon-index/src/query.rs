@@ -235,6 +235,24 @@ const MSG_JOINS: &str = "FROM messages m LEFT JOIN users u ON u.id = m.author_id
     LEFT JOIN liveness l ON l.message_id = m.id LEFT JOIN deletions d ON d.message_id = m.id";
 
 impl Index {
+    /// Messages in `channels` with message-scoped media (anything but the
+    /// author's avatar) that has not been downloaded.
+    pub fn messages_missing_media(&self, channels: &[Snowflake]) -> Result<Vec<Snowflake>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT m.id FROM messages m JOIN message_blobs mb ON mb.message_id = m.id
+             LEFT JOIN blobs b ON b.url_key = mb.url_key
+             WHERE m.channel_id = ?1 AND mb.role != 'avatar' AND b.url_key IS NULL ORDER BY m.id",
+        )?;
+        let mut out = Vec::new();
+        for c in channels {
+            let rows = stmt.query_map([sid(c.0)], |r| r.get::<_, i64>(0))?;
+            for r in rows {
+                out.push(uid(r?));
+            }
+        }
+        Ok(out)
+    }
+
     /// Messages that reply to (or forward) `id`.
     pub fn referrers(&self, id: Snowflake) -> Result<Vec<MessageRow>> {
         let sql = format!("SELECT {MSG_COLS} {MSG_JOINS} WHERE m.ref_id = ?1 ORDER BY m.id");

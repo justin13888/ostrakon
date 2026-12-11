@@ -8,6 +8,7 @@ use ostrakon_discord::capture::MessagePage;
 use ostrakon_discord::capture::SearchScope;
 use ostrakon_discord::client::Client;
 use ostrakon_discord::model::view::ChannelView;
+use ostrakon_discord::model::view::MessageView;
 use ostrakon_discord::model::view::channel_type;
 use ostrakon_index::MessageFilter;
 
@@ -325,4 +326,64 @@ pub fn fetch_mine(
         sink.checkpoint()?;
     }
     Ok(found.len() as u64)
+}
+
+/// Download media of `targets` that was never fetched (or failed before).
+/// Expired attachment links are re-signed on the way. Returns the number of
+/// downloads that still failed.
+pub fn fetch_missing_media(
+    ws: &Workspace,
+    cap: &Capturer<'_>,
+    targets: &[Snowflake],
+    rep: &dyn Reporter,
+) -> anyhow::Result<u64> {
+    let mut sink = ws.sink()?;
+    let mut failed = 0;
+    for id in targets {
+        let Some(m) = ws.index.message(*id)? else {
+            continue;
+        };
+        let missing = ws.index.message_blobs(m.id)?.into_iter().any(|b| {
+            b.role != "avatar" && ws.index.blob_by_key(&b.url_key).ok().flatten().is_none()
+        });
+        if !missing {
+            continue;
+        }
+        let key = format!("discord:message:{}:{}", m.channel_id, m.id);
+        if let Some(env) = ws.index.latest("discord.message", &key)? {
+            let view: MessageView = env.data_as()?;
+            for w in cap.message_media(&view, MediaOptions::default(), &mut sink)? {
+                failed += 1;
+                rep.log(format!("  warning: {w}"));
+            }
+        }
+    }
+    sink.checkpoint()?;
+    Ok(failed)
+}
+
+/// Retry media that was never downloaded for every message in `channels`.
+/// Returns (messages with missing media, downloads that still failed).
+pub fn retry_media(
+    ws: &Workspace,
+    client: &Client,
+    channels: &[Snowflake],
+    rep: &dyn Reporter,
+) -> anyhow::Result<(u64, u64)> {
+    let cap = Capturer::new(client, ws.repo.blobs()).with_account(ws.me()?);
+    let ids = ws.index.messages_missing_media(channels)?;
+    rep.log(format!(
+        "{} messages have media that was never downloaded",
+        ids.len()
+    ));
+    let mut failed = 0;
+    for (n, chunk) in ids.chunks(50).enumerate() {
+        failed += fetch_missing_media(ws, &cap, chunk, rep)?;
+        rep.progress(
+            "messages",
+            ((n + 1) * 50).min(ids.len()) as u64,
+            Some(ids.len() as u64),
+        );
+    }
+    Ok((ids.len() as u64, failed))
 }

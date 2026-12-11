@@ -85,7 +85,7 @@ pub enum Cmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Fetch identity, DMs, friends, servers and their channels.
+    /// Fetch identity, your DMs and group DMs, and friends.
     Discover {
         /// Also list servers and their channels (outside the supported scope:
         /// ostrakon archives and deletes DMs and group DMs).
@@ -110,6 +110,9 @@ pub enum Cmd {
         /// Only your own messages in this server or DM channel, via search.
         #[arg(long, hide = true)]
         mine_in: Option<Snowflake>,
+        /// Only retry media that was never downloaded (no message paging).
+        #[arg(long)]
+        retry_media: bool,
         /// Re-page whole channels to capture edits and deletions.
         #[arg(long)]
         refresh: bool,
@@ -368,6 +371,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             guilds,
             mine_in,
             refresh,
+            retry_media,
             reactions,
             no_media,
             no_threads,
@@ -412,6 +416,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 anyhow::bail!(
                     "nothing to fetch: give channel ids, --all-dms, --guild or --mine-in (run `discover` first)"
                 );
+            }
+            if retry_media {
+                let (n, failed) = with_client(&ws, &net, |c| {
+                    engine::fetch::retry_media(&ws, c, &targets, &rep)
+                })?;
+                println!("{n} messages had missing media; {failed} downloads still failed");
+                return Ok(());
             }
             let r = with_client(&ws, &net, |c| {
                 engine::fetch::fetch_channels(&ws, c, &targets, &opts, &rep)
