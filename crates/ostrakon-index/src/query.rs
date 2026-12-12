@@ -234,7 +234,153 @@ const MSG_COLS: &str = "m.id, m.channel_id, m.author_id, COALESCE(u.global_name,
 const MSG_JOINS: &str = "FROM messages m LEFT JOIN users u ON u.id = m.author_id LEFT JOIN marks k ON k.message_id = m.id
     LEFT JOIN liveness l ON l.message_id = m.id LEFT JOIN deletions d ON d.message_id = m.id";
 
+/// Everything known about a person, for display.
+#[derive(Debug, Clone, Default)]
+pub struct PersonRow {
+    /// Id.
+    pub id: Snowflake,
+    /// Username (unique handle).
+    pub username: Option<String>,
+    /// Display name.
+    pub global_name: Option<String>,
+    /// Archived avatar blob.
+    pub avatar_sha: Option<String>,
+    /// Archived banner blob.
+    pub banner_sha: Option<String>,
+    /// Relationship type (1 friend, 2 blocked, 3 incoming request, 4 outgoing request).
+    pub relationship: Option<u8>,
+    /// Your private nickname for them.
+    pub nickname: Option<String>,
+    /// Relationship start.
+    pub since: Option<String>,
+    /// Your private note on them.
+    pub note: Option<String>,
+    /// Profile bio.
+    pub bio: Option<String>,
+    /// Pronouns.
+    pub pronouns: Option<String>,
+    /// Pre-2023 `name#1234` username.
+    pub legacy_username: Option<String>,
+    /// Connected accounts: (type, name, verified).
+    pub connections: Vec<(String, String, bool)>,
+    /// Mutual friends.
+    pub mutual_friends: Option<i64>,
+    /// Mutual servers.
+    pub mutual_guilds: Option<i64>,
+    /// True once a profile was captured.
+    pub has_profile: bool,
+}
+
+impl PersonRow {
+    /// Best human name: nickname, display name, then username.
+    pub fn display(&self) -> String {
+        self.nickname
+            .clone()
+            .or_else(|| self.global_name.clone())
+            .or_else(|| self.username.clone())
+            .unwrap_or_else(|| self.id.to_string())
+    }
+}
+
 impl Index {
+    /// Everything known about user `id`.
+    pub fn person(&self, id: Snowflake) -> Result<Option<PersonRow>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT u.username, u.global_name, u.avatar, r.kind, r.nickname, r.since, n.note,
+                        p.bio, p.pronouns, p.legacy_username, p.banner, p.connections, p.mutual_friends, p.mutual_guilds,
+                        p.user_id IS NOT NULL
+                 FROM users u LEFT JOIN relationships r ON r.user_id = u.id LEFT JOIN notes n ON n.user_id = u.id
+                 LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = ?1",
+                [sid(id.0)],
+                |r| {
+                    Ok((
+                        (r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?),
+                        (r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?),
+                        r.get::<_, Option<String>>(6)?,
+                        (r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(8)?, r.get::<_, Option<String>>(9)?),
+                        (r.get::<_, Option<String>>(10)?, r.get::<_, Option<String>>(11)?),
+                        (r.get::<_, Option<i64>>(12)?, r.get::<_, Option<i64>>(13)?, r.get::<_, bool>(14)?),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            (username, global_name, avatar),
+            (rel, nickname, since),
+            note,
+            (bio, pronouns, legacy),
+            (banner, conns),
+            (mf, mg, has_profile),
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let sha = |kind: &str, hash: Option<String>| -> Result<Option<String>> {
+            Ok(match hash {
+                Some(h) => self
+                    .blob_by_key(&ostrakon_discord::capture::user_asset_url(kind, id, &h))?
+                    .map(|(s, _)| s),
+                None => None,
+            })
+        };
+        let connections = conns
+            .and_then(|c| serde_json::from_str::<Vec<serde_json::Value>>(&c).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| {
+                (
+                    c["type"].as_str().unwrap_or("?").to_owned(),
+                    c["name"].as_str().unwrap_or("").to_owned(),
+                    c["verified"].as_bool().unwrap_or(false),
+                )
+            })
+            .collect();
+        Ok(Some(PersonRow {
+            id,
+            username,
+            global_name,
+            avatar_sha: sha("avatars", avatar)?,
+            banner_sha: sha("banners", banner)?,
+            relationship: rel.and_then(|k| u8::try_from(k).ok()),
+            nickname,
+            since,
+            note,
+            bio,
+            pronouns,
+            legacy_username: legacy,
+            connections,
+            mutual_friends: mf,
+            mutual_guilds: mg,
+            has_profile,
+        }))
+    }
+
+    /// The other people in a conversation: current recipients, then anyone
+    /// else who wrote in it (e.g. left a group). Excludes `me`.
+    pub fn channel_people(
+        &self,
+        channel: Snowflake,
+        me: Option<Snowflake>,
+    ) -> Result<Vec<Snowflake>> {
+        let mut out: Vec<Snowflake> = self
+            .channel_view(channel)?
+            .map(|v| v.recipients.iter().map(|u| u.id).collect())
+            .unwrap_or_default();
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT DISTINCT author_id FROM messages WHERE channel_id = ?1")?;
+        for r in stmt.query_map([sid(channel.0)], |r| r.get::<_, i64>(0))? {
+            let id = uid(r?);
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out.retain(|u| Some(*u) != me);
+        Ok(out)
+    }
+
     /// Ids of every bundle at least one indexed record came from.
     pub fn known_bundle_ids(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self
@@ -777,6 +923,13 @@ impl Index {
             {
                 out.extend(v.recipients.iter().map(|u| u.id));
             }
+        }
+        // Everyone who wrote in a conversation, including people who left.
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT m.author_id FROM messages m JOIN channels c ON c.id = m.channel_id WHERE c.kind IN (1, 3)",
+        )?;
+        for r in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+            out.push(uid(r?));
         }
         out.sort();
         out.dedup();

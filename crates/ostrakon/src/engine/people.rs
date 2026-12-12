@@ -12,6 +12,13 @@ pub fn fetch_people(ws: &Workspace, client: &Client, rep: &dyn Reporter) -> anyh
     let people = ws.index.people()?;
     let me = ws.me()?;
     let mut sink = ws.sink()?;
+    match cap.notes(&mut sink) {
+        Ok(true) => rep.log("notes captured".into()),
+        Ok(false) => rep.log("notes unavailable".into()),
+        Err(e) if !e.is_fatal() => rep.log(format!("notes: {e}")),
+        Err(e) => return Err(e.into()),
+    }
+    sink.checkpoint()?;
     let total = people.len() as u64;
     let mut n = 0;
     for (i, id) in people.into_iter().enumerate() {

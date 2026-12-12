@@ -54,7 +54,8 @@ pub fn record(
         description: description.to_owned(),
         fixed_in: tool_id(),
     };
-    let mut source = json!({"method": "-", "route": "-", "representation": "full", "tool": tool_id()});
+    let mut source =
+        json!({"method": "-", "route": "-", "representation": "full", "tool": tool_id()});
     if let Some(a) = ws.me()? {
         source["account"] = json!(a.to_string());
     }

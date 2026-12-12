@@ -186,9 +186,30 @@ impl Index {
                 if let Ok(r) = serde_json::from_str::<RelationshipView>(data) {
                     self.upsert_user(&r.user, id)?;
                     self.conn.execute(
-                        "INSERT OR REPLACE INTO relationships (user_id, kind, nickname) VALUES (?1, ?2, ?3)",
-                        params![sid(r.id.0), r.kind, r.nickname],
+                        "INSERT OR REPLACE INTO relationships (user_id, kind, nickname, since) VALUES (?1, ?2, ?3, ?4)",
+                        params![sid(r.id.0), r.kind, r.nickname, r.since],
                     )?;
+                }
+            },
+            "discord.user_profile" => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                    self.project_profile(&v, id)?;
+                }
+            },
+            "discord.notes" => {
+                if let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_str::<serde_json::Value>(data)
+                {
+                    // A notes record is the whole map: it replaces the previous one.
+                    self.conn.execute("DELETE FROM notes", [])?;
+                    for (user, note) in map {
+                        if let (Ok(u), Some(n)) = (user.parse::<u64>(), note.as_str()) {
+                            self.conn.execute(
+                                "INSERT OR REPLACE INTO notes (user_id, note) VALUES (?1, ?2)",
+                                params![sid(u), n],
+                            )?;
+                        }
+                    }
                 }
             },
             "discord.guild" => {
@@ -287,6 +308,50 @@ impl Index {
             },
             _ => {},
         }
+        Ok(())
+    }
+
+    fn project_profile(&self, v: &serde_json::Value, id: i64) -> Result<()> {
+        let Some(user) = v
+            .get("user")
+            .and_then(|u| serde_json::from_value::<UserView>(u.clone()).ok())
+        else {
+            return Ok(());
+        };
+        self.upsert_user(&user, id)?;
+        let s = |p: &str| {
+            v.pointer(p)
+                .and_then(|x| x.as_str())
+                .filter(|x| !x.is_empty())
+        };
+        let connections: Vec<serde_json::Value> = v
+            .get("connected_accounts")
+            .and_then(|c| c.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|c| {
+                        serde_json::json!({"type": c.get("type"), "name": c.get("name"), "verified": c.get("verified")})
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO profiles (user_id, bio, pronouns, legacy_username, banner, connections, mutual_friends, mutual_guilds, record_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                sid(user.id.0),
+                s("/user_profile/bio").or_else(|| s("/user/bio")),
+                s("/user_profile/pronouns"),
+                s("/legacy_username"),
+                s("/user/banner"),
+                serde_json::to_string(&connections)?,
+                v.get("mutual_friends_count")
+                    .and_then(|x| x.as_i64())
+                    .or_else(|| v.get("mutual_friends").and_then(|x| x.as_array()).map(|a| a.len() as i64)),
+                v.get("mutual_guilds").and_then(|x| x.as_array()).map(|a| a.len() as i64),
+                id
+            ],
+        )?;
         Ok(())
     }
 

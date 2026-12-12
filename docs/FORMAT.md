@@ -165,8 +165,9 @@ therefore always copies its bytes unchanged.
 | type | key | data |
 |---|---|---|
 | `discord.user` | `discord:user:<id>` | Discord user object |
-| `discord.user_profile` | `discord:user_profile:<account>:<id>` | `GET /users/{id}/profile` response (viewer-relative: mutuals, notes) |
+| `discord.user_profile` | `discord:user_profile:<account>:<id>` | `GET /users/{id}/profile` response (viewer-relative: mutuals) |
 | `discord.relationship` | `discord:relationship:<account>:<user id>` | relationship object |
+| `discord.notes` | `discord:notes:<account>` | `GET /users/@me/notes` response, verbatim: an object mapping user id → the account's private note on that user (absent before 2026-12-12). Each record is the whole map at `observed_at`; a user missing from a later map had their note removed. |
 | `discord.guild` | `discord:guild:<id>` | guild object |
 | `discord.member` | `discord:member:<guild>:<user>` | guild member object |
 | `discord.channel` | `discord:channel:<id>` | channel object (incl. DMs, group DMs, threads; a thread may be `embedded` from a message's `/thread`) |

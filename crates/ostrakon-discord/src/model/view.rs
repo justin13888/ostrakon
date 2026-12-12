@@ -404,6 +404,9 @@ pub struct RelationshipView {
     /// Private nickname.
     #[serde(default)]
     pub nickname: Option<String>,
+    /// When the relationship started (ISO 8601).
+    #[serde(default)]
+    pub since: Option<String>,
 }
 
 /// Search response: `messages` is a list of context groups (hit plus neighbours).

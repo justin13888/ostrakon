@@ -18,10 +18,10 @@ use rusqlite::OptionalExtension;
 use rusqlite::params;
 
 /// Index schema version (bump to force a rebuild).
-pub const SCHEMA_VERSION: &str = "4";
+pub const SCHEMA_VERSION: &str = "5";
 
 /// Derived tables, dropped when the schema version changes.
-const DERIVED_TABLES: [&str; 13] = [
+const DERIVED_TABLES: [&str; 15] = [
     "records",
     "users",
     "guilds",
@@ -32,6 +32,8 @@ const DERIVED_TABLES: [&str; 13] = [
     "blobs",
     "members",
     "relationships",
+    "profiles",
+    "notes",
     "absences",
     "gaps",
     "deletions",

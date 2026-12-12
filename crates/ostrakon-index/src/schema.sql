@@ -54,7 +54,13 @@ CREATE TABLE IF NOT EXISTS blobs (
 );
 CREATE INDEX IF NOT EXISTS blobs_sha ON blobs (sha256);
 CREATE TABLE IF NOT EXISTS members (guild_id INTEGER, user_id INTEGER, roles TEXT NOT NULL, PRIMARY KEY (guild_id, user_id));
-CREATE TABLE IF NOT EXISTS relationships (user_id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, nickname TEXT);
+CREATE TABLE IF NOT EXISTS relationships (user_id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, nickname TEXT, since TEXT);
+CREATE TABLE IF NOT EXISTS profiles (
+  user_id INTEGER PRIMARY KEY, bio TEXT, pronouns TEXT, legacy_username TEXT, banner TEXT,
+  connections TEXT NOT NULL DEFAULT '[]',  -- JSON [{type, name, verified}]
+  mutual_friends INTEGER, mutual_guilds INTEGER, record_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notes (user_id INTEGER PRIMARY KEY, note TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS absences (key TEXT PRIMARY KEY, observed_at TEXT NOT NULL, reason TEXT);
 CREATE TABLE IF NOT EXISTS gaps (record_id INTEGER PRIMARY KEY, type TEXT NOT NULL, path TEXT NOT NULL, message TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS deletions (

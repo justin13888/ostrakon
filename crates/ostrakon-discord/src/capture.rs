@@ -977,6 +977,26 @@ impl<'a> Capturer<'a> {
         }
     }
 
+    /// `GET /users/@me/notes`: the account's private notes on other users,
+    /// recorded whole as `discord.notes`. Returns `false` if unavailable.
+    pub fn notes(&self, sink: &mut dyn Sink) -> Result<bool> {
+        let route = "/users/@me/notes";
+        match self.get_raw(route, route, Class::Read) {
+            Ok((raw, req)) => {
+                let key = match self.account() {
+                    Some(a) => format!("discord:notes:{a}"),
+                    None => "discord:notes:unknown".to_owned(),
+                };
+                sink.emit(self.envelope("discord.notes", key, &req, raw)?)?;
+                Ok(true)
+            },
+            Err(CaptureError::Client(e)) if matches!(e.status(), Some(400 | 403 | 404)) => {
+                Ok(false)
+            },
+            Err(e) => Err(e),
+        }
+    }
+
     /// `DELETE /channels/{c}/messages/{m}`. `Ok(true)` = deleted, `Ok(false)` = already gone (10008).
     pub fn delete_message(
         &self,
@@ -1299,12 +1319,14 @@ pub enum SearchScope {
 
 /// CDN URL of a user's avatar, if set.
 pub fn avatar_url(u: &UserView) -> Option<String> {
-    let h = u.avatar.as_ref()?;
-    let ext = if h.starts_with("a_") { "gif" } else { "png" };
-    Some(format!(
-        "https://cdn.discordapp.com/avatars/{}/{h}.{ext}?size=4096",
-        u.id
-    ))
+    Some(user_asset_url("avatars", u.id, u.avatar.as_ref()?))
+}
+
+/// CDN URL of a user's avatar (`kind` = `avatars`) or banner (`banners`)
+/// from its hash (FORMAT.md §7).
+pub fn user_asset_url(kind: &str, user: Snowflake, hash: &str) -> String {
+    let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+    format!("https://cdn.discordapp.com/{kind}/{user}/{hash}.{ext}?size=4096")
 }
 
 fn encode_path_segment(s: &str) -> String {
