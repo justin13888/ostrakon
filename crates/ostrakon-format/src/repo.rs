@@ -23,12 +23,13 @@ use crate::bundle::BundleWriter;
 use crate::envelope::Envelope;
 use crate::manifest::RepoDescriptor;
 
-/// An open, exclusively locked repository.
+/// An open repository: exclusively locked for writing, or read-only.
 pub struct Repo {
     root: PathBuf,
     descriptor: RepoDescriptor,
     blobs: BlobStore,
-    _lock: File,
+    /// `None` = read-only: no lock taken, no writes allowed.
+    _lock: Option<File>,
 }
 
 impl std::fmt::Debug for Repo {
@@ -70,6 +71,51 @@ impl Repo {
         Self::open(root)
     }
 
+    /// Open an existing repository for reading only, without the lock, so
+    /// it can be viewed while another process writes. Sealed bundles and
+    /// blobs are immutable once published; bundles are published by an
+    /// atomic rename, so a reader never sees a partial one. Every write
+    /// through this handle fails with [`Error::ReadOnly`].
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let descriptor = Self::read_descriptor(&root)?;
+        let blobs = BlobStore::open(root.join("blobs"))?;
+        Ok(Self {
+            root,
+            descriptor,
+            blobs,
+            _lock: None,
+        })
+    }
+
+    /// True if opened with [`Repo::open_read_only`].
+    pub fn is_read_only(&self) -> bool {
+        self._lock.is_none()
+    }
+
+    /// Fail with [`Error::ReadOnly`] on a read-only handle.
+    pub fn ensure_writable(&self) -> Result<()> {
+        if self.is_read_only() {
+            Err(Error::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn read_descriptor(root: &Path) -> Result<RepoDescriptor> {
+        let rp = root.join("REPO.json");
+        let bytes = fs::read(&rp).map_err(|e| Error::io(&rp, e))?;
+        let descriptor: RepoDescriptor =
+            serde_json::from_slice(&bytes).map_err(|e| Error::json("REPO.json", e))?;
+        if descriptor.format != "ostrakon-repo" || descriptor.format_version != FORMAT_VERSION {
+            return Err(Error::NotARepo(format!(
+                "{} v{}",
+                descriptor.format, descriptor.format_version
+            )));
+        }
+        Ok(descriptor)
+    }
+
     /// Open an existing repository.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
@@ -107,7 +153,7 @@ impl Repo {
             root,
             descriptor,
             blobs,
-            _lock: lock,
+            _lock: Some(lock),
         };
         repo.clean_stale_tmp();
         Ok(repo)
@@ -197,6 +243,7 @@ impl Repo {
 
     /// Start writing a new bundle.
     pub fn begin_bundle(&self, meta: BundleMeta) -> Result<BundleWriter> {
+        self.ensure_writable()?;
         let parents = self.latest_bundle_ids()?;
         BundleWriter::create(
             &self.bundles_dir(),
@@ -213,6 +260,7 @@ impl Repo {
         meta: BundleMeta,
         max_segment_bytes: u64,
     ) -> Result<BundleWriter> {
+        self.ensure_writable()?;
         let parents = self.latest_bundle_ids()?;
         BundleWriter::create(
             &self.bundles_dir(),

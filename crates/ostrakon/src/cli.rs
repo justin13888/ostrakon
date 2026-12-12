@@ -337,7 +337,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Logout => return crate::token::logout(),
         _ => {},
     }
-    let mut ws = Workspace::open(&cli.archive)?;
+    let mut ws = match Workspace::open(&cli.archive) {
+        Ok(ws) => ws,
+        // The TUI can still show the archive while a fetch is writing it.
+        Err(e) if matches!(cmd, Cmd::Tui) && is_locked(&e) => {
+            Workspace::open_read_only(&cli.archive)?
+        },
+        Err(e) => return Err(e),
+    };
     match cmd {
         Cmd::Login | Cmd::Logout => {},
         Cmd::Probe => with_client(&ws, &net, |c| probe(c))?,
@@ -663,6 +670,15 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Tui => crate::tui::run(ws, net)?,
     }
     Ok(())
+}
+
+fn is_locked(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<ostrakon_format::Error>(),
+            Some(ostrakon_format::Error::Locked(_))
+        )
+    })
 }
 
 fn probe(c: &Client) -> anyhow::Result<()> {

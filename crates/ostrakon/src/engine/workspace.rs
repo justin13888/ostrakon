@@ -54,6 +54,25 @@ impl Workspace {
         Ok(ws)
     }
 
+    /// Open the archive read-only, for viewing while another process holds
+    /// the write lock. Nothing can be written through the result.
+    pub fn open_read_only(root: &Path) -> anyhow::Result<Self> {
+        let repo = Repo::open_read_only(root)
+            .with_context(|| format!("opening archive at {}", root.display()))?;
+        let index = Index::open_read_only(&repo.index_path()).context(
+            "the index is being rebuilt by the other process; try again when it finishes",
+        )?;
+        Ok(Self {
+            repo: Arc::new(repo),
+            index,
+        })
+    }
+
+    /// True if opened with [`Workspace::open_read_only`].
+    pub fn read_only(&self) -> bool {
+        self.repo.is_read_only()
+    }
+
     /// Ingest bundles the index has never seen: one published by a commit
     /// that crashed before marking its records sealed, or one copied in from
     /// another machine. Without this the next commit would seal the same
@@ -81,7 +100,11 @@ impl Workspace {
 
     /// Another index connection to the same database (for worker threads).
     pub fn second_handle(&self) -> anyhow::Result<Self> {
-        let (index, _) = Index::open(&self.repo.index_path())?;
+        let index = if self.read_only() {
+            Index::open_read_only(&self.repo.index_path())?
+        } else {
+            Index::open(&self.repo.index_path())?.0
+        };
         Ok(Self {
             repo: self.repo.clone(),
             index,
@@ -142,6 +165,7 @@ impl Workspace {
 
     /// A sink that journals and indexes captured records.
     pub fn sink(&self) -> anyhow::Result<StagingSink<'_>> {
+        self.repo.ensure_writable()?;
         Ok(StagingSink {
             journal: Journal::create(&self.repo.staging_dir())?,
             index: &self.index,

@@ -469,6 +469,78 @@ fn people_are_captured_and_findable() -> R {
     Ok(())
 }
 
+/// While one process holds the write lock (e.g. a long fetch), the archive
+/// can still be viewed read-only, and nothing can be written through that view.
+#[test]
+fn locked_archive_opens_read_only_and_refuses_writes() -> R {
+    use crossterm::event::Event;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+    let (_rt, server, _state) = start()?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("archive");
+    let mut ws = Workspace::open(&root)?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    let client = Client::new(cfg)?;
+    let q = Quiet;
+    engine::discover::discover(&ws, &client, &Default::default(), &q)?;
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &Default::default(), &q)?;
+    engine::commit::commit(&mut ws, "ctx", &q)?;
+
+    // `ws` still holds the lock.
+    assert!(Workspace::open(&root).is_err(), "second writer is refused");
+    let mut ro = Workspace::open_read_only(&root)?;
+    assert!(ro.read_only());
+    assert_eq!(
+        ro.index
+            .count_messages(Some(Snowflake(DM)), &MessageFilter::default())?,
+        5
+    );
+    assert!(ro.sink().is_err(), "no staging through a read-only view");
+    ro.index
+        .set_mark(&[Snowflake(10)], Mark::Archive, true)
+        .err()
+        .ok_or("index write must fail")?;
+    assert!(
+        engine::commit::commit(&mut ro, "x", &q).is_err(),
+        "no bundle through a read-only view"
+    );
+    assert!(
+        engine::fetch::fetch_channels(&ro, &client, &[Snowflake(DM)], &Default::default(), &q)
+            .is_err()
+    );
+
+    let key = |c: KeyCode| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
+    let screen = ostrakon::tui::snapshot(
+        Workspace::open_read_only(&root)?,
+        Default::default(),
+        &[
+            key(KeyCode::Down),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('x')),
+            key(KeyCode::Char('f')),
+        ],
+        160,
+        40,
+    )?;
+    assert!(screen.contains("READ-ONLY"), "{screen}");
+    assert!(
+        screen.contains("hi from friend"),
+        "browsing works\n{screen}"
+    );
+    assert!(
+        screen.contains("read-only: another ostrakon"),
+        "write keys explain themselves\n{screen}"
+    );
+    assert!(!ws.index.message(Snowflake(50))?.ok_or("m")?.mark_delete);
+    drop(ws);
+    assert!(Workspace::open(&root).is_ok(), "lock released");
+    Ok(())
+}
+
 /// A commit that crashed after publishing its bundle but before marking the
 /// records sealed in the index: reopening the archive notices the bundle, and
 /// the next commit does not seal the same records again.

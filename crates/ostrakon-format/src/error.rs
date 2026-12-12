@@ -30,6 +30,9 @@ pub enum Error {
     /// Another process holds the repository lock.
     #[error("repository is locked by another ostrakon process ({0})")]
     Locked(PathBuf),
+    /// A write was attempted through a read-only handle.
+    #[error("archive opened read-only (another ostrakon process is writing)")]
+    ReadOnly,
     /// Data failed an integrity check.
     #[error("integrity failure: {0}")]
     Integrity(String),

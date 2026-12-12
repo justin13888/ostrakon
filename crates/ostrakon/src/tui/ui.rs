@@ -127,6 +127,17 @@ fn draw_top(f: &mut Frame<'_>, app: &App, area: Rect) {
                 .fg(Color::Black)
                 .add_modifier(Modifier::BOLD),
         ),
+        if app.ws.read_only() {
+            Span::styled(
+                " READ-ONLY (another ostrakon is writing · r reloads) ",
+                Style::new()
+                    .bg(Color::Yellow)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw("")
+        },
         Span::raw(format!(" {}  ", app.ws.repo.root().display())),
         Span::styled(
             format!(

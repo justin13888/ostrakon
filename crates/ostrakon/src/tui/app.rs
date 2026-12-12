@@ -272,6 +272,9 @@ impl App {
             rx,
         };
         app.reload_all()?;
+        if app.ws.read_only() {
+            app.push_log("READ-ONLY view: another ostrakon process (e.g. a fetch) holds the archive. Browsing works; r reloads to see its progress.".into());
+        }
         if app.channels.is_empty() {
             app.push_log("Empty archive. Press `d` to discover your account (needs `ostrakon login`). `?` for help.".into());
         }
@@ -748,6 +751,12 @@ impl App {
             return self.on_dialog_key(d, k);
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if self.ws.read_only() && writes(k.code) {
+            self.push_log(
+                "read-only: another ostrakon process is writing the archive; quit it (or wait) to change anything".into(),
+            );
+            return Ok(());
+        }
         match k.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if ctrl => self.quit = true,
@@ -1127,6 +1136,30 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// Keys whose action writes the archive or index, or calls Discord.
+fn writes(k: KeyCode) -> bool {
+    matches!(
+        k,
+        KeyCode::Char(
+            'd' | 'f'
+                | 'F'
+                | 'R'
+                | 'P'
+                | 'V'
+                | ' '
+                | 'x'
+                | 'v'
+                | 'a'
+                | 'A'
+                | 'X'
+                | 'U'
+                | 'c'
+                | 'L'
+                | 'D'
+        )
+    )
 }
 
 fn mark_name(m: Mark) -> &'static str {

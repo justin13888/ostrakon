@@ -51,6 +51,9 @@ pub enum Error {
     /// Format failure.
     #[error(transparent)]
     Format(#[from] ostrakon_format::Error),
+    /// A read-only open found an index that needs a rebuild.
+    #[error("index needs a rebuild")]
+    Stale,
 }
 
 /// Result alias.
@@ -72,6 +75,21 @@ impl Index {
     pub fn open(path: &Path) -> Result<(Self, bool)> {
         let conn = Connection::open(path)?;
         Self::init(conn)
+    }
+
+    /// Open the index read-only (while another process writes it; WAL mode
+    /// lets readers proceed). Fails if the index needs a rebuild.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(60))?;
+        let idx = Self { conn };
+        if idx.meta("schema_version")?.as_deref() != Some(SCHEMA_VERSION) {
+            return Err(Error::Stale);
+        }
+        Ok(idx)
     }
 
     /// An in-memory index (tests).
