@@ -345,8 +345,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     }
     let mut ws = match Workspace::open(&cli.archive) {
         Ok(ws) => ws,
-        // The TUI can still show the archive while a fetch is writing it.
-        Err(e) if matches!(cmd, Cmd::Tui) && is_locked(&e) => {
+        // Read-only commands still work while a fetch is writing.
+        Err(e)
+            if matches!(cmd, Cmd::Tui | Cmd::Audit { .. } | Cmd::Stats | Cmd::Gaps)
+                && is_locked(&e) =>
+        {
+            eprintln!("note: another ostrakon process is writing; showing a read-only view");
             Workspace::open_read_only(&cli.archive)?
         },
         Err(e) => return Err(e),

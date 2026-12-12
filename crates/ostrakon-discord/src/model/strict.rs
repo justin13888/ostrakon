@@ -1189,6 +1189,21 @@ pub struct UserProfile {
     pub guild_member: Option<GuildMember>,
     #[serde(default)]
     pub guild_member_profile: Option<Value>,
+    /// Observed `true` on profiles of users whose profile is limited to you.
+    #[serde(default)]
+    pub private: Option<bool>,
+    /// Wishlist id → visibility settings.
+    #[serde(default)]
+    pub wishlist_settings: Option<std::collections::BTreeMap<Snowflake, WishlistSetting>>,
+}
+
+/// One entry of `wishlist_settings`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WishlistSetting {
+    /// Observed `1`.
+    pub visibility: u8,
+    pub updated_at: Iso8601,
 }
 
 /// Assembled reactor list (ostrakon-authored wrapper; see FORMAT.md §5.1).
@@ -1197,5 +1212,8 @@ pub struct UserProfile {
 pub struct ReactionUsers {
     pub emoji: Emoji,
     pub burst: bool,
+    /// False when a page after the first failed (FORMAT.md §5.1).
+    #[serde(default)]
+    pub complete: Option<bool>,
     pub users: Vec<User>,
 }
