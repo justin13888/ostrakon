@@ -106,10 +106,17 @@ impl Respond for Fake {
                 "recipients": [user(FRIEND, "friend")]}]),
             ),
             "/users/@me/relationships" => ok(
-                json!([{"id": FRIEND.to_string(), "type": 1, "user": user(FRIEND, "friend"), "nickname": null,
+                json!([{"id": FRIEND.to_string(), "type": 1, "user": user(FRIEND, "friend"), "nickname": "Buddy",
                 "since": "2020-01-01T00:00:00+00:00"}]),
             ),
             "/users/@me/guilds" => ok(json!([])),
+            "/users/@me/notes" => ok(json!({FRIEND.to_string(): "met at uni"})),
+            p if p == format!("/users/{FRIEND}/profile") => ok(json!({
+                "user": user(FRIEND, "friend"),
+                "user_profile": {"bio": "hello from my bio", "pronouns": "they/them"},
+                "connected_accounts": [{"type": "github", "id": "9", "name": "friendgh", "verified": true}],
+                "mutual_guilds": [], "mutual_friends": [], "legacy_username": "friend#0001"
+            })),
             "/files/photo.png" => {
                 ResponseTemplate::new(200).set_body_raw(b"PNGBYTES!".to_vec(), "image/png")
             },

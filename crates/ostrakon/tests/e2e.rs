@@ -210,10 +210,11 @@ fn full_archive_and_delete_cycle() -> R {
     );
 
     // 8. The TUI shows the archive: open the DM, filter to my messages.
+    use crossterm::event::Event;
     use crossterm::event::KeyCode;
     use crossterm::event::KeyEvent;
     use crossterm::event::KeyModifiers;
-    let key = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+    let key = |c: KeyCode| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
     let screen = ostrakon::tui::snapshot(
         ws.second_handle()?,
         Default::default(),
@@ -370,6 +371,101 @@ fn retry_media_fetches_what_is_missing() -> R {
     );
     let (n, _) = engine::fetch::retry_media(&ws, &client, &[Snowflake(DM)], &q)?;
     assert_eq!(n, 0);
+    Ok(())
+}
+
+/// Profiles, private notes, nicknames and friend status are captured, sealed
+/// and shown; conversations can be found by username and navigated by mouse.
+#[test]
+fn people_are_captured_and_findable() -> R {
+    use crossterm::event::Event;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+    let (_rt, server, _state) = start()?;
+    let dir = tempfile::tempdir()?;
+    let mut ws = Workspace::open(&dir.path().join("archive"))?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    let client = Client::new(cfg)?;
+    let q = Quiet;
+    engine::discover::discover(&ws, &client, &Default::default(), &q)?;
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &Default::default(), &q)?;
+    engine::people::fetch_people(&ws, &client, &q)?;
+    engine::commit::commit(&mut ws, "people", &q)?;
+    // Survives a rebuild from sealed bundles alone.
+    ws.reindex()?;
+    let p = ws.index.person(Snowflake(FRIEND))?.ok_or("friend")?;
+    assert_eq!(p.username.as_deref(), Some("friend"));
+    assert_eq!(p.nickname.as_deref(), Some("Buddy"));
+    assert_eq!(p.relationship, Some(1));
+    assert_eq!(p.since.as_deref(), Some("2020-01-01T00:00:00+00:00"));
+    assert_eq!(p.note.as_deref(), Some("met at uni"));
+    assert_eq!(p.bio.as_deref(), Some("hello from my bio"));
+    assert_eq!(p.pronouns.as_deref(), Some("they/them"));
+    assert_eq!(p.legacy_username.as_deref(), Some("friend#0001"));
+    assert_eq!(
+        p.connections,
+        vec![("github".into(), "friendgh".into(), true)]
+    );
+    assert!(p.has_profile);
+
+    let key = |c: KeyCode| Event::Key(KeyEvent::new(c, KeyModifiers::NONE));
+    let click = |x: u16, y: u16| {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let snap = |events: &[Event]| {
+        ostrakon::tui::snapshot(ws.second_handle()?, Default::default(), events, 160, 40)
+    };
+    // Find by username, case-insensitively, with or without "@".
+    let mut find = vec![key(KeyCode::Char('/'))];
+    find.extend("@FRIE".chars().map(|c| key(KeyCode::Char(c))));
+    find.push(key(KeyCode::Enter));
+    let screen = snap(&find)?;
+    assert!(screen.contains("Direct messages (1)"), "{screen}");
+    assert!(screen.contains("Buddy"), "nickname names the DM\n{screen}");
+    let mut miss = vec![key(KeyCode::Char('/'))];
+    miss.extend("nobody".chars().map(|c| key(KeyCode::Char(c))));
+    let screen = snap(&miss)?;
+    assert!(screen.contains("Direct messages (0)"), "{screen}");
+    // Click the DM (row 3: top bar, border, header), then the People tab.
+    let screen = snap(&[click(4, 3)])?;
+    assert!(
+        screen.contains("hi from friend"),
+        "click opens the DM\n{screen}"
+    );
+    let people_tab = ostrakon::tui::snapshot(
+        ws.second_handle()?,
+        Default::default(),
+        &[click(4, 3), key(KeyCode::Char('i'))],
+        160,
+        40,
+    )?;
+    if std::env::var_os("SHOW_TUI").is_some() {
+        println!("{people_tab}");
+    }
+    for want in [
+        "@friend",
+        "met at uni",
+        "friend since 2020-01-01",
+        "hello from my bio",
+        "github: friendgh",
+        "they/them",
+    ] {
+        assert!(people_tab.contains(want), "{want}\n{people_tab}");
+    }
+    // The tab title is clickable too.
+    let screen = snap(&[click(4, 3), click(124, 1)])?;
+    assert!(screen.contains("met at uni"), "{screen}");
     Ok(())
 }
 

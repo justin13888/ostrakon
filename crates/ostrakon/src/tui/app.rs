@@ -8,9 +8,14 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 
+use std::collections::HashMap;
+
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
 use ostrakon_discord::Snowflake;
 use ostrakon_discord::client::ClientStatus;
 use ostrakon_discord::model::view::channel_type;
@@ -19,11 +24,14 @@ use ostrakon_index::Mark;
 use ostrakon_index::MessageBlob;
 use ostrakon_index::MessageFilter;
 use ostrakon_index::MessageRow;
+use ostrakon_index::PersonRow;
 use ostrakon_index::Stats;
+use ratatui::layout::Rect;
 
 use super::jobs;
 use super::jobs::JobEvent;
 use super::jobs::JobKind;
+use super::ui::Hits;
 use crate::engine::NetSettings;
 use crate::engine::Workspace;
 use crate::engine::fetch::FetchOptions;
@@ -38,6 +46,15 @@ pub enum Focus {
     Channels,
     /// Message list.
     Messages,
+}
+
+/// What the right-hand pane shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoTab {
+    /// The selected message.
+    Message,
+    /// The people in the open conversation.
+    People,
 }
 
 /// A row in the channel tree.
@@ -102,6 +119,8 @@ pub enum Dialog {
     },
     /// Text filter input.
     Search(String),
+    /// Conversation finder input (filters the list as you type).
+    FindChannel(String),
     /// Raw JSON of the selected message's latest revision.
     Raw(String, u16),
 }
@@ -186,6 +205,24 @@ pub struct App {
     pub stats: Stats,
     /// Quit requested.
     pub quit: bool,
+    /// Right pane tab.
+    pub info: InfoTab,
+    /// Everyone known, by id.
+    pub persons: HashMap<Snowflake, PersonRow>,
+    /// People in the open conversation.
+    pub people: Vec<PersonRow>,
+    /// Selected person.
+    pub person_sel: usize,
+    /// Human name per entry of `channels`.
+    pub chan_names: Vec<String>,
+    /// Lowercase search text per entry of `channels`.
+    chan_hay: Vec<String>,
+    /// Conversation filter.
+    pub chan_filter: Option<String>,
+    /// Where things were drawn last frame.
+    pub hits: Hits,
+    /// Last click (for click-again-to-open).
+    last_click: Option<(Rect, u64)>,
     tx: Sender<JobEvent>,
     /// Job events.
     pub rx: Receiver<JobEvent>,
@@ -222,6 +259,15 @@ impl App {
             job: None,
             stats: Stats::default(),
             quit: false,
+            info: InfoTab::Message,
+            persons: HashMap::new(),
+            people: vec![],
+            person_sel: 0,
+            chan_names: vec![],
+            chan_hay: vec![],
+            chan_filter: None,
+            hits: Hits::default(),
+            last_click: None,
             tx,
             rx,
         };
@@ -245,8 +291,90 @@ impl App {
         self.me = self.ws.me()?;
         self.stats = self.ws.index.stats()?;
         self.channels = self.ws.index.channels()?;
+        self.load_people_index()?;
         self.build_tree();
+        self.load_conversation_people()?;
         self.reload_messages(true)
+    }
+
+    /// Everyone's profile, conversation names and search text.
+    fn load_people_index(&mut self) -> anyhow::Result<()> {
+        self.persons.clear();
+        self.chan_names.clear();
+        self.chan_hay.clear();
+        for c in &self.channels {
+            let mut hay = c.display.to_lowercase();
+            let mut name = c.display.clone();
+            if matches!(c.kind, channel_type::DM | channel_type::GROUP_DM) {
+                let ids = self.ws.index.channel_people(c.id, self.me)?;
+                let mut names = Vec::new();
+                for id in ids {
+                    if !self.persons.contains_key(&id)
+                        && let Some(p) = self.ws.index.person(id)?
+                    {
+                        self.persons.insert(id, p);
+                    }
+                    if let Some(p) = self.persons.get(&id) {
+                        names.push(p.display());
+                        for s in [&p.username, &p.global_name, &p.nickname, &p.legacy_username]
+                            .into_iter()
+                            .flatten()
+                        {
+                            hay.push(' ');
+                            hay.push_str(&s.to_lowercase());
+                        }
+                    }
+                }
+                let channel_name = self
+                    .ws
+                    .index
+                    .channel_view(c.id)?
+                    .and_then(|v| v.name)
+                    .filter(|n| !n.is_empty());
+                if c.kind == channel_type::DM {
+                    if let Some(n) = names.first() {
+                        name = n.clone();
+                    }
+                } else if let Some(n) = channel_name {
+                    name = n;
+                } else if !names.is_empty() {
+                    name = names.join(", ");
+                }
+                hay.push(' ');
+                hay.push_str(&name.to_lowercase());
+            }
+            self.chan_names.push(name);
+            self.chan_hay.push(hay);
+        }
+        Ok(())
+    }
+
+    fn load_conversation_people(&mut self) -> anyhow::Result<()> {
+        self.people = match self.current {
+            Some(c) => self
+                .ws
+                .index
+                .channel_people(c, self.me)?
+                .into_iter()
+                .filter_map(|id| self.persons.get(&id).cloned())
+                .collect(),
+            None => Vec::new(),
+        };
+        self.person_sel = self.person_sel.min(self.people.len().saturating_sub(1));
+        Ok(())
+    }
+
+    fn channel_matches(&self, i: usize) -> bool {
+        match &self.chan_filter {
+            None => true,
+            Some(q) => {
+                let hay = self.chan_hay.get(i).map_or("", String::as_str);
+                q.to_lowercase()
+                    .trim_start_matches('@')
+                    .split_whitespace()
+                    .all(|w| hay.contains(w))
+            },
+        }
     }
 
     fn build_tree(&mut self) {
@@ -255,19 +383,19 @@ impl App {
             .channels
             .iter()
             .enumerate()
-            .filter(|(_, c)| matches!(c.kind, channel_type::DM | channel_type::GROUP_DM))
+            .filter(|(i, c)| {
+                matches!(c.kind, channel_type::DM | channel_type::GROUP_DM)
+                    && self.channel_matches(*i)
+            })
             .map(|(i, _)| i)
             .collect();
-        if !dms.is_empty() {
-            tree.push(TreeItem::Header("Direct messages".into()));
-            tree.extend(dms.into_iter().map(|i| TreeItem::Channel(i, 0)));
-        }
+        tree.push(TreeItem::Header(format!("Direct messages ({})", dms.len())));
+        tree.extend(dms.into_iter().map(|i| TreeItem::Channel(i, 0)));
         let mut guild: Option<Snowflake> = None;
         for (i, c) in self.channels.iter().enumerate() {
             let Some(g) = c.guild_id else { continue };
-            if channel_type::is_thread(c.kind)
-                || !(channel_type::has_messages(c.kind) || channel_type::has_threads(c.kind))
-            {
+            // Servers are out of scope: only show channels that hold messages.
+            if channel_type::is_thread(c.kind) || c.messages == 0 || !self.channel_matches(i) {
                 continue;
             }
             if guild != Some(g) {
@@ -647,13 +775,7 @@ impl App {
             KeyCode::PageUp => self.move_sel(-20)?,
             KeyCode::Char('g') | KeyCode::Home => self.move_sel(i64::MIN / 2)?,
             KeyCode::Char('G') | KeyCode::End => self.move_sel(i64::MAX / 2)?,
-            KeyCode::Enter if self.focus == Focus::Channels => {
-                if let Some(c) = self.tree_channel() {
-                    self.current = Some(c.id);
-                    self.focus = Focus::Messages;
-                    self.reload_messages(true)?;
-                }
-            },
+            KeyCode::Enter if self.focus == Focus::Channels => self.open_tree_selection()?,
             KeyCode::Enter => {
                 if let Some(d) = &self.detail {
                     self.dialog = Some(Dialog::Raw(d.raw.clone(), 0));
@@ -716,8 +838,20 @@ impl App {
                 self.status = self.status.next();
                 self.reload_messages(true)?;
             },
+            KeyCode::Char('/') if self.focus == Focus::Channels || self.current.is_none() => {
+                self.focus = Focus::Channels;
+                self.dialog = Some(Dialog::FindChannel(
+                    self.chan_filter.clone().unwrap_or_default(),
+                ));
+            },
             KeyCode::Char('/') => {
                 self.dialog = Some(Dialog::Search(self.text.clone().unwrap_or_default()))
+            },
+            KeyCode::Char('i') => {
+                self.info = match self.info {
+                    InfoTab::Message => InfoTab::People,
+                    InfoTab::People => InfoTab::Message,
+                };
             },
             KeyCode::Char('c') => {
                 let n = self.ws.index.marked(Mark::Archive)?.len() as u64;
@@ -741,18 +875,8 @@ impl App {
                 }
             },
             KeyCode::Char('o') => self.open_blob(),
-            KeyCode::Char(']') => {
-                let n = self.detail.as_ref().map_or(0, |d| d.blobs.len());
-                if n > 0 {
-                    self.blob_sel = (self.blob_sel + 1) % n;
-                }
-            },
-            KeyCode::Char('[') => {
-                let n = self.detail.as_ref().map_or(0, |d| d.blobs.len());
-                if n > 0 {
-                    self.blob_sel = (self.blob_sel + n - 1) % n;
-                }
-            },
+            KeyCode::Char(']') => self.cycle_item(1),
+            KeyCode::Char('[') => self.cycle_item(-1),
             KeyCode::Char('p') => self.show_preview = !self.show_preview,
             KeyCode::Char('r') => self.reload_all()?,
             _ => {},
@@ -763,7 +887,33 @@ impl App {
     fn on_dialog_key(&mut self, d: Dialog, k: KeyEvent) -> anyhow::Result<()> {
         match d {
             Dialog::Help => {},
+            Dialog::FindChannel(mut s) => {
+                match k.code {
+                    KeyCode::Enter => {},
+                    KeyCode::Esc => s.clear(),
+                    KeyCode::Backspace => {
+                        s.pop();
+                        self.dialog = Some(Dialog::FindChannel(s.clone()));
+                    },
+                    KeyCode::Char(c) => {
+                        s.push(c);
+                        self.dialog = Some(Dialog::FindChannel(s.clone()));
+                    },
+                    _ => self.dialog = Some(Dialog::FindChannel(s.clone())),
+                }
+                self.chan_filter = if s.trim().is_empty() { None } else { Some(s) };
+                self.build_tree();
+                // Select the first match.
+                if let Some(i) = self
+                    .tree
+                    .iter()
+                    .position(|t| matches!(t, TreeItem::Channel(..)))
+                {
+                    self.tree_sel = i;
+                }
+            },
             Dialog::Raw(s, scroll) => match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {},
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.dialog = Some(Dialog::Raw(s, scroll.saturating_add(1)))
                 },
@@ -851,6 +1001,129 @@ impl App {
                     })
                 },
             },
+        }
+        Ok(())
+    }
+}
+
+impl App {
+    fn open_tree_selection(&mut self) -> anyhow::Result<()> {
+        if let Some(c) = self.tree_channel() {
+            self.current = Some(c.id);
+            self.focus = Focus::Messages;
+            self.person_sel = 0;
+            self.load_conversation_people()?;
+            self.reload_messages(true)?;
+        }
+        Ok(())
+    }
+
+    fn cycle_item(&mut self, delta: i64) {
+        let (n, sel) = match self.info {
+            InfoTab::Message => (
+                self.detail.as_ref().map_or(0, |d| d.blobs.len()),
+                &mut self.blob_sel,
+            ),
+            InfoTab::People => (self.people.len(), &mut self.person_sel),
+        };
+        if n > 0 {
+            *sel = (*sel as i64 + delta).rem_euclid(n as i64) as usize;
+        }
+    }
+
+    /// Blob to preview: the selected person's avatar (People tab) or the
+    /// selected image attachment (Message tab).
+    pub fn preview_sha(&self) -> Option<String> {
+        match self.info {
+            InfoTab::People => self.people.get(self.person_sel)?.avatar_sha.clone(),
+            InfoTab::Message => self
+                .selected_blob()
+                .filter(|b| {
+                    b.content_type
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("image/"))
+                })
+                .and_then(|b| b.sha256.clone()),
+        }
+    }
+
+    /// Handle a mouse event against what was drawn last.
+    pub fn on_mouse(&mut self, m: MouseEvent) -> anyhow::Result<()> {
+        let at = |r: &Rect| r.contains(ratatui::layout::Position::new(m.column, m.row));
+        if let Some(d) = self.dialog.take() {
+            match (m.kind, &d) {
+                (MouseEventKind::ScrollDown, Dialog::Raw(s, sc)) => {
+                    self.dialog = Some(Dialog::Raw(s.clone(), sc.saturating_add(3)));
+                },
+                (MouseEventKind::ScrollUp, Dialog::Raw(s, sc)) => {
+                    self.dialog = Some(Dialog::Raw(s.clone(), sc.saturating_sub(3)));
+                },
+                // A click outside closes read-only dialogs; inputs stay open.
+                (MouseEventKind::Down(MouseButton::Left), Dialog::Help | Dialog::Raw(..))
+                    if self.hits.dialog.is_some_and(|r| !at(&r)) || matches!(d, Dialog::Help) => {},
+                _ => self.dialog = Some(d),
+            }
+            return Ok(());
+        }
+        let hits = self.hits.clone();
+        match m.kind {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let delta = if m.kind == MouseEventKind::ScrollDown {
+                    3
+                } else {
+                    -3
+                };
+                if at(&hits.channels) {
+                    self.focus = Focus::Channels;
+                    self.move_sel(delta)?;
+                } else if at(&hits.messages) {
+                    self.focus = Focus::Messages;
+                    self.move_sel(delta)?;
+                } else if at(&hits.detail) {
+                    self.cycle_item(delta.signum());
+                }
+            },
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((_, key)) = hits.buttons.iter().find(|(r, _)| at(r)) {
+                    return self.on_key(KeyEvent::new(*key, KeyModifiers::NONE));
+                }
+                if let Some((_, tab)) = hits.tabs.iter().find(|(r, _)| at(r)) {
+                    self.info = *tab;
+                    return Ok(());
+                }
+                if let Some((r, i)) = hits.people.iter().find(|(r, _)| at(r)) {
+                    self.person_sel = *i;
+                    self.last_click = Some((*r, *i as u64));
+                    return Ok(());
+                }
+                if let Some((r, i)) = hits.blobs.iter().find(|(r, _)| at(r)) {
+                    let again = self.last_click == Some((*r, *i as u64)) && self.blob_sel == *i;
+                    self.blob_sel = *i;
+                    self.last_click = Some((*r, *i as u64));
+                    if again {
+                        self.open_blob();
+                    }
+                    return Ok(());
+                }
+                if at(&hits.channels) {
+                    let row = hits.channels_offset + usize::from(m.row - hits.channels.y);
+                    if row < self.tree.len() {
+                        self.focus = Focus::Channels;
+                        self.tree_sel = row;
+                        self.open_tree_selection()?;
+                    }
+                } else if at(&hits.messages) {
+                    let idx = hits.messages_first + u64::from(m.row - hits.messages.y);
+                    if idx < self.total {
+                        self.focus = Focus::Messages;
+                        self.sel = idx;
+                        self.ensure_window()?;
+                        self.load_detail()?;
+                        self.info = InfoTab::Message;
+                    }
+                }
+            },
+            _ => {},
         }
         Ok(())
     }

@@ -24,12 +24,7 @@ struct Preview {
 }
 
 fn load_preview(app: &app::App, cache: &mut Option<Preview>) {
-    let blob = app.selected_blob().filter(|b| {
-        b.content_type
-            .as_deref()
-            .is_some_and(|c| c.starts_with("image/"))
-    });
-    let Some(sha) = blob.and_then(|b| b.sha256.clone()) else {
+    let Some(sha) = app.preview_sha() else {
         *cache = None;
         return;
     };
@@ -62,6 +57,8 @@ pub fn run(ws: Workspace, net: NetSettings) -> anyhow::Result<()> {
     let mut app = app::App::new(ws, net)?;
     let protocol = karet_fileview::image::detect_protocol();
     let mut terminal = ratatui::init();
+    // Mouse capture: click, wheel. Terminal text selection then needs Shift.
+    crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
     let mut cache: Option<Preview> = None;
     let mut kitty_shown: Option<(String, ratatui::layout::Rect)> = None;
     let res = (|| -> anyhow::Result<()> {
@@ -74,7 +71,11 @@ pub fn run(ws: Workspace, net: NetSettings) -> anyhow::Result<()> {
                 None
             };
             let mut drawn = None;
-            terminal.draw(|f| drawn = ui::draw(f, &app, img))?;
+            terminal.draw(|f| {
+                let (rect, hits) = ui::draw(f, &app, img);
+                drawn = rect;
+                app.hits = hits;
+            })?;
             if protocol == GraphicsProtocol::Kitty {
                 let want = match (drawn, cache.as_ref()) {
                     (Some(r), Some(p)) if app.dialog.is_none() => Some((p.sha.clone(), r)),
@@ -102,12 +103,15 @@ pub fn run(ws: Workspace, net: NetSettings) -> anyhow::Result<()> {
                 }
                 break;
             }
-            if crossterm::event::poll(Duration::from_millis(150))?
-                && let Event::Key(k) = crossterm::event::read()?
-                && k.kind != KeyEventKind::Release
-                && let Err(e) = app.on_key(k)
-            {
-                app.push_log(format!("error: {e:#}"));
+            if crossterm::event::poll(Duration::from_millis(150))? {
+                let res = match crossterm::event::read()? {
+                    Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
+                    Event::Mouse(m) => app.on_mouse(m),
+                    _ => Ok(()),
+                };
+                if let Err(e) = res {
+                    app.push_log(format!("error: {e:#}"));
+                }
             }
         }
         Ok(())
@@ -119,22 +123,30 @@ pub fn run(ws: Workspace, net: NetSettings) -> anyhow::Result<()> {
             karet_fileview::image::kitty_delete_all()
         );
     }
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     ratatui::restore();
     res
 }
 
-/// Render the TUI headlessly after feeding `keys` (for tests and docs).
+/// Render the TUI headlessly after feeding `events` (for tests and docs).
 /// Waits for any started job to finish between keys.
 pub fn snapshot(
     ws: Workspace,
     net: NetSettings,
-    keys: &[crossterm::event::KeyEvent],
+    events: &[Event],
     width: u16,
     height: u16,
 ) -> anyhow::Result<String> {
     let mut app = app::App::new(ws, net)?;
-    for k in keys {
-        app.on_key(*k)?;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))?;
+    for ev in events {
+        // Draw first so mouse events hit what is on screen.
+        terminal.draw(|f| app.hits = ui::draw(f, &app, None).1)?;
+        match ev {
+            Event::Key(k) => app.on_key(*k)?,
+            Event::Mouse(m) => app.on_mouse(*m)?,
+            _ => {},
+        }
         while app.job.is_some() {
             app.poll_jobs();
             std::thread::sleep(Duration::from_millis(20));
@@ -144,7 +156,6 @@ pub fn snapshot(
     let mut cache = None;
     load_preview(&app, &mut cache);
     let img = cache.as_ref().and_then(|p| p.image.as_ref());
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))?;
     terminal.draw(|f| {
         ui::draw(f, &app, img);
     })?;
