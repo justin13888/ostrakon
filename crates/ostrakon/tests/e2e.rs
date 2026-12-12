@@ -469,6 +469,69 @@ fn people_are_captured_and_findable() -> R {
     Ok(())
 }
 
+/// Every reactor list is captured; a list Discord reports as empty is not
+/// requested; a list that cannot be read is reported, never recorded as
+/// "nobody reacted".
+#[test]
+fn reactors_are_captured_and_failures_reported() -> R {
+    let (_rt, server, state) = start()?;
+    {
+        let mut st = state.lock().map_err(|_| "lock")?;
+        if let Some(m) = st.messages.get_mut(&20) {
+            m["reactions"] = reactions();
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::open(&dir.path().join("archive"))?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    let client = Client::new(cfg)?;
+    let log = Collect::default();
+    engine::discover::discover(&ws, &client, &Default::default(), &log)?;
+    let opts = engine::fetch::FetchOptions {
+        reactions: true,
+        ..Default::default()
+    };
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &opts, &log)?;
+
+    let mut asked = state.lock().map_err(|_| "lock")?.reaction_requests.clone();
+    asked.sort();
+    let want: Vec<(String, String)> = [
+        ("%F0%9F%91%8D", "0"),
+        ("%F0%9F%94%A5", "0"),
+        ("party:77", "0"),
+        ("party:77", "1"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_owned(), b.to_owned()))
+    .collect();
+    assert_eq!(
+        asked, want,
+        "no request for the empty super-reaction list of 👍"
+    );
+
+    let mut stmt = ws
+        .index
+        .conn()
+        .prepare("SELECT key FROM records WHERE type = 'discord.reaction_users' ORDER BY key")?;
+    let keys: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let k = |s: &str| format!("discord:reaction_users:{DM}:20:{s}");
+    assert_eq!(
+        keys,
+        vec![k("77"), k("77:burst"), k("👍")],
+        "no record for 🔥"
+    );
+    let logs = log.0.lock().map_err(|_| "lock")?.join("\n");
+    assert!(
+        logs.contains("reactions on 20"),
+        "the 🔥 failure is reported\n{logs}"
+    );
+    Ok(())
+}
+
 /// While one process holds the write lock (e.g. a long fetch), the archive
 /// can still be viewed read-only, and nothing can be written through that view.
 #[test]

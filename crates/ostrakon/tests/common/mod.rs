@@ -33,6 +33,34 @@ pub struct State {
     /// Messages that appear the moment the first DELETE arrives (a reply
     /// racing with deletion).
     pub on_delete: Vec<(u64, Value)>,
+    /// Reactor-list requests seen: (emoji path segment, type).
+    pub reaction_requests: Vec<(String, String)>,
+}
+
+/// Reactions for a message: 👍 (2 normal), custom :party: (1 normal + 1
+/// super), 🔥 (1 normal, whose reactor list is forbidden).
+pub fn reactions() -> Value {
+    let r = |emoji: Value, normal: u64, burst: u64| {
+        json!({"emoji": emoji, "count": normal + burst, "count_details": {"burst": burst, "normal": normal},
+               "burst_colors": [], "me_burst": false, "burst_me": false, "me": true, "burst_count": burst})
+    };
+    json!([
+        r(json!({"id": null, "name": "👍"}), 2, 0),
+        r(json!({"id": "77", "name": "party"}), 1, 1),
+        r(json!({"id": null, "name": "🔥"}), 1, 0),
+    ])
+}
+
+/// Collects log lines.
+#[derive(Default)]
+pub struct Collect(pub Mutex<Vec<String>>);
+impl Reporter for Collect {
+    fn log(&self, msg: String) {
+        if let Ok(mut v) = self.0.lock() {
+            v.push(msg);
+        }
+    }
+    fn progress(&self, _label: &str, _done: u64, _total: Option<u64>) {}
 }
 
 /// A reply from `author` to message `to`.
@@ -97,6 +125,18 @@ impl Respond for Fake {
                 },
                 None => ResponseTemplate::new(404)
                     .set_body_json(json!({"message": "Unknown Message", "code": 10008})),
+            };
+        }
+        if let Some((_, seg)) = path.split_once("/reactions/") {
+            let ty = q.get("type").cloned().unwrap_or_default();
+            st.reaction_requests.push((seg.to_owned(), ty.clone()));
+            return match (seg, ty.as_str()) {
+                ("%F0%9F%91%8D", "0") => ok(json!([user(ME, "me"), user(FRIEND, "friend")])),
+                ("party:77", "0") => ok(json!([user(FRIEND, "friend")])),
+                ("party:77", "1") => ok(json!([user(ME, "me")])),
+                ("%F0%9F%94%A5", _) => ResponseTemplate::new(403)
+                    .set_body_json(json!({"message": "Missing Access", "code": 50001})),
+                _ => ok(json!([])),
             };
         }
         match path.as_str() {

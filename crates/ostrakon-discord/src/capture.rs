@@ -238,8 +238,8 @@ fn raw_of(body: Vec<u8>, route: &str) -> Result<Box<RawValue>> {
 pub struct MessagePage {
     /// Messages in this page (any order).
     pub messages: Vec<MessageView>,
-    /// Per message (same order), the verbatim `reactions[].emoji` objects.
-    pub reaction_emoji: Vec<Vec<Box<RawValue>>>,
+    /// Per message (same order), its reactions.
+    pub reaction_emoji: Vec<Vec<ReactionRef>>,
 }
 
 impl MessagePage {
@@ -885,13 +885,21 @@ impl<'a> Capturer<'a> {
         &self,
         channel: Snowflake,
         message: Snowflake,
-        emoji_raw: &RawValue,
+        reaction: &ReactionRef,
         sink: &mut dyn Sink,
     ) -> Result<()> {
         let route = "/channels/{channel_id}/messages/{message_id}/reactions/{emoji}";
+        let emoji_raw: &RawValue = &reaction.emoji;
         let emoji: EmojiView = view(emoji_raw, route)?;
         let seg = encode_path_segment(&emoji.route_segment());
-        for burst in [false, true] {
+        // A list whose count Discord reports as zero is empty: skip asking.
+        // Without count_details, ask for both.
+        let passes = [(false, reaction.normal), (true, reaction.burst)];
+        for burst in passes
+            .into_iter()
+            .filter(|(_, n)| *n != Some(0))
+            .map(|(b, _)| b)
+        {
             let mut users: Vec<Box<RawValue>> = Vec::new();
             let mut after: Option<Snowflake> = None;
             let mut complete = true;
@@ -909,11 +917,16 @@ impl<'a> Capturer<'a> {
                         pages.push(req);
                         p
                     },
-                    Err(CaptureError::Client(e)) if matches!(e.status(), Some(400 | 403 | 404)) => {
-                        // A failure after the first page leaves the list partial.
-                        complete = after.is_none() && users.is_empty();
+                    Err(CaptureError::Client(e))
+                        if matches!(e.status(), Some(400 | 403 | 404)) && !users.is_empty() =>
+                    {
+                        // A failure after the first page: record what was
+                        // read, marked partial.
+                        complete = false;
                         break;
                     },
+                    // A failure on the first page leaves nothing to record;
+                    // report it rather than imply there were no reactors.
                     Err(e) => return Err(e),
                 };
                 let n = page.len();
@@ -1352,11 +1365,32 @@ fn embedded_thread(raw: &RawValue, route: &str) -> Result<Option<Box<RawValue>>>
     Ok(w.thread.filter(|t| t.get() != "null"))
 }
 
-/// The verbatim `reactions[].emoji` objects of a message, in order.
-fn reaction_emojis(raw: &RawValue, route: &str) -> Result<Vec<Box<RawValue>>> {
+/// A message's reaction: its verbatim `emoji` object and, when Discord
+/// sent `count_details`, how many normal and super (burst) reactions it has.
+#[derive(Debug)]
+pub struct ReactionRef {
+    /// `reactions[].emoji`, verbatim.
+    pub emoji: Box<RawValue>,
+    /// `count_details.normal`.
+    pub normal: Option<u64>,
+    /// `count_details.burst`.
+    pub burst: Option<u64>,
+}
+
+/// The reactions of a message, in order.
+fn reaction_emojis(raw: &RawValue, route: &str) -> Result<Vec<ReactionRef>> {
+    #[derive(Deserialize)]
+    struct Counts {
+        #[serde(default)]
+        normal: Option<u64>,
+        #[serde(default)]
+        burst: Option<u64>,
+    }
     #[derive(Deserialize)]
     struct R {
         emoji: Box<RawValue>,
+        #[serde(default)]
+        count_details: Option<Counts>,
     }
     #[derive(Deserialize)]
     struct M {
@@ -1367,7 +1401,11 @@ fn reaction_emojis(raw: &RawValue, route: &str) -> Result<Vec<Box<RawValue>>> {
     Ok(m.reactions
         .unwrap_or_default()
         .into_iter()
-        .map(|r| r.emoji)
+        .map(|r| ReactionRef {
+            emoji: r.emoji,
+            normal: r.count_details.as_ref().and_then(|c| c.normal),
+            burst: r.count_details.as_ref().and_then(|c| c.burst),
+        })
         .collect())
 }
 
