@@ -151,6 +151,8 @@ pub struct ReqCtx {
     date: Option<String>,
     /// Every page's path, for records assembled from several requests.
     pages: Vec<String>,
+    /// JSON request body, for requests that send one (`source.body`).
+    body: Option<Value>,
 }
 
 impl ReqCtx {
@@ -170,6 +172,7 @@ impl ReqCtx {
             } else {
                 Vec::new()
             },
+            body: first.body.clone(),
         })
     }
 }
@@ -311,6 +314,9 @@ impl<'a> Capturer<'a> {
             if let Some(d) = &ctx.date {
                 v["date"] = json!(d);
             }
+            if let Some(b) = &ctx.body {
+                v["body"] = b.clone();
+            }
             if !ctx.pages.is_empty() {
                 v["pages"] = json!(ctx.pages);
             }
@@ -352,6 +358,7 @@ impl<'a> Capturer<'a> {
             status: r.status,
             date: r.date,
             pages: Vec::new(),
+            body: body.cloned(),
         };
         Ok((r.body, ctx))
     }
@@ -806,6 +813,91 @@ impl<'a> Capturer<'a> {
         Ok(false)
     }
 
+    /// `GET /users/@me/dms/{user_id}`: the DM channel with `user` if one
+    /// exists, open or closed. Read-only (unlike `POST /users/@me/channels`,
+    /// which reopens or creates a DM). `Ok(None)` if there is none.
+    pub fn dm_with(&self, user: Snowflake, sink: &mut dyn Sink) -> Result<Option<ChannelView>> {
+        let route = "/users/@me/dms/{user_id}";
+        match self.get_raw(&format!("/users/@me/dms/{user}"), route, Class::Read) {
+            Ok((raw, req)) => {
+                let c: ChannelView = view(&raw, route)?;
+                sink.emit(self.envelope(
+                    "discord.channel",
+                    format!("discord:channel:{}", c.id),
+                    &req,
+                    raw,
+                )?)?;
+                Ok(Some(c))
+            },
+            Err(CaptureError::Client(e)) if matches!(e.status(), Some(400 | 403 | 404)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// One page of the DM-wide search (`POST /users/@me/messages/search/tabs`,
+    /// the apps' "search all DMs") for messages by `author`, newest first.
+    /// Read-only. Returns the channel ids of the hits, the cursor for the
+    /// next page (`None` at the end) and Discord's total, if sent. The whole
+    /// response is kept as a `discord.response` record.
+    pub fn search_dms_page(
+        &self,
+        author: Snowflake,
+        cursor: Option<&Value>,
+        sink: &mut dyn Sink,
+    ) -> Result<(Vec<Snowflake>, Option<Value>, Option<u64>)> {
+        let route = "/users/@me/messages/search/tabs";
+        let mut tab = serde_json::json!({
+            "author_id": [author.to_string()],
+            "sort_by": "timestamp",
+            "sort_order": "desc",
+            "limit": 25
+        });
+        if let Some(c) = cursor {
+            tab["cursor"] = c.clone();
+        }
+        let body = serde_json::json!({"tabs": {"messages": tab}, "track_exact_total_hits": true});
+        let (bytes, req) = self.request(Method::POST, route, route, Class::Search, Some(&body))?;
+        let v: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            CaptureError::Client(ClientError::Decode {
+                route: route.into(),
+                message: e.to_string(),
+            })
+        })?;
+        let raw =
+            serde_json::value::to_raw_value(&v).map_err(|e| CaptureError::Sink(e.to_string()))?;
+        // The request body (in `source.body`) is part of what was asked;
+        // key each page by its cursor so pages are not revisions of one another.
+        let page_key = match cursor {
+            Some(c) => format!("discord:response:{route}?author_id={author}&cursor={c}"),
+            None => format!("discord:response:{route}?author_id={author}"),
+        };
+        sink.emit(self.envelope("discord.response", page_key, &req, raw)?)?;
+        let t = &v["tabs"]["messages"];
+        let mut channels = Vec::new();
+        let mut push = |id: Option<&str>| {
+            if let Some(id) = id.and_then(|s| s.parse::<u64>().ok()).map(Snowflake)
+                && !channels.contains(&id)
+            {
+                channels.push(id);
+            }
+        };
+        for hit in t["messages"].as_array().into_iter().flatten() {
+            // A hit is a message, or a group of messages (hit plus context).
+            match hit.as_array() {
+                Some(group) => group.iter().for_each(|m| push(m["channel_id"].as_str())),
+                None => push(hit["channel_id"].as_str()),
+            }
+        }
+        for c in t["channels"].as_array().into_iter().flatten() {
+            push(c["id"].as_str());
+        }
+        let next = t
+            .get("cursor")
+            .filter(|c| !c.is_null() && c.as_object().is_none_or(|o| !o.is_empty()))
+            .cloned();
+        Ok((channels, next, t["total_results"].as_u64()))
+    }
+
     /// Search own (or any author's) messages in a guild or DM channel, newest
     /// first, 25 per page; calls `on_page` after each page. Stops when
     /// `on_page` returns false.
@@ -1139,6 +1231,7 @@ impl<'a> Capturer<'a> {
             status: meta.status,
             date: meta.date,
             pages: Vec::new(),
+            body: None,
         };
         sink.emit(Envelope::from_value(
             &self.normalizer,

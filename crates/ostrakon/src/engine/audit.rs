@@ -40,6 +40,8 @@ pub struct Audit {
     pub notes_captured: bool,
     /// When a Discord data package was imported (finds closed DMs).
     pub package_imported: Option<String>,
+    /// When `find-closed-dms` last completed both lookups and the search.
+    pub closed_dms_searched: Option<String>,
     /// Fields or types the strict models do not cover yet.
     pub model_gaps: u64,
 }
@@ -58,6 +60,7 @@ impl Audit {
             && self.profiles_never_fetched.is_empty()
             && self.notes_captured
             && self.package_imported.is_some()
+            && self.closed_dms_searched.is_some()
             && self.model_gaps == 0
     }
 }
@@ -124,5 +127,6 @@ pub fn audit(ws: &Workspace) -> anyhow::Result<Audit> {
         None => false,
     };
     a.package_imported = ws.index.meta("package_imported_at")?;
+    a.closed_dms_searched = ws.index.meta("closed_dms_searched_at")?;
     Ok(a)
 }

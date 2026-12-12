@@ -647,6 +647,79 @@ fn refused_downloads_are_recorded_as_unavailable() -> R {
     Ok(())
 }
 
+/// Closed DMs are found without opening anything on Discord: by a read-only
+/// lookup for every user the archive knows (here, a mutual friend), and by
+/// the DM-wide search for your own messages (here, a closed group DM).
+#[test]
+fn closed_dms_are_found_read_only() -> R {
+    let (_rt, server, state) = start()?;
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::open(&dir.path().join("archive"))?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    let client = Client::new(cfg)?;
+    let q = Quiet;
+    engine::discover::discover(&ws, &client, &Default::default(), &q)?;
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &Default::default(), &q)?;
+    engine::people::fetch_people(&ws, &client, &q)?;
+    assert!(ws.index.channel_view(Snowflake(CLOSED_DM))?.is_none());
+
+    let opts = engine::closed::ClosedDmOptions {
+        lookup: true,
+        search: true,
+        max_search_pages: None,
+    };
+    let r = engine::closed::find_closed_dms(&ws, &client, &opts, &q)?;
+    assert_eq!(r.found_by_lookup, vec![Snowflake(CLOSED_DM)]);
+    assert_eq!(r.found_by_search, vec![Snowflake(CLOSED_GROUP)]);
+    assert_eq!(
+        (r.search_pages, r.search_total, r.search_finished),
+        (2, Some(2), true)
+    );
+    assert!(ws.index.channel_view(Snowflake(CLOSED_DM))?.is_some());
+    assert!(ws.index.channel_view(Snowflake(CLOSED_GROUP))?.is_some());
+
+    let st = state.lock().map_err(|_| "lock")?;
+    // Only the friend-of-friend was looked up (FRIEND's DM is already known).
+    let lookups: Vec<&String> = st
+        .requests
+        .iter()
+        .filter(|(_, p)| p.starts_with("/users/@me/dms/"))
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(lookups, vec![&format!("/users/@me/dms/{OLD}")]);
+    // Nothing was opened or created: the only POSTs are searches.
+    for (m, p) in &st.requests {
+        assert!(
+            m != "POST" || p == "/users/@me/messages/search/tabs",
+            "{m} {p}"
+        );
+        assert!(m != "PUT" && m != "PATCH" && m != "DELETE", "{m} {p}");
+    }
+    assert_eq!(
+        st.search_bodies[0]["tabs"]["messages"]["author_id"],
+        json!([ME.to_string()])
+    );
+    assert_eq!(
+        st.search_bodies[1]["tabs"]["messages"]["cursor"],
+        json!({"timestamp": "1", "type": "timestamp"})
+    );
+    drop(st);
+    // The search request body is kept as provenance.
+    let mut stmt = ws.index.conn().prepare(
+        "SELECT line FROM records WHERE type = 'discord.response' AND key LIKE 'discord:response:/users/@me/messages/search/tabs%'",
+    )?;
+    let lines: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(lines.len(), 2);
+    let env = ostrakon_format::envelope::Envelope::from_line(&lines[0])?;
+    assert_eq!(env.source["method"], "POST");
+    assert!(env.source["body"]["tabs"]["messages"]["author_id"].is_array());
+    Ok(())
+}
+
 /// While one process holds the write lock (e.g. a long fetch), the archive
 /// can still be viewed read-only, and nothing can be written through that view.
 #[test]

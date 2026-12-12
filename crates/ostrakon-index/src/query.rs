@@ -387,6 +387,45 @@ impl Index {
         Ok(out)
     }
 
+    /// Every user id the archive mentions: users seen anywhere (authors,
+    /// recipients, friends, profiles), mutual friends listed in profiles,
+    /// and everyone in a reactor list.
+    pub fn known_user_ids(&self) -> Result<Vec<Snowflake>> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut stmt = self.conn.prepare("SELECT id FROM users")?;
+        for r in stmt.query_map([], |r| r.get::<_, i64>(0))? {
+            out.insert(uid(r?));
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT line FROM records WHERE type IN ('discord.user_profile', 'discord.reaction_users')",
+        )?;
+        for line in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let env = Envelope::from_line(&line?)?;
+            let v: serde_json::Value = serde_json::from_str(env.data.get())?;
+            for list in ["mutual_friends", "users"] {
+                for u in v[list].as_array().into_iter().flatten() {
+                    if let Some(id) = u["id"].as_str().and_then(|s| s.parse::<u64>().ok()) {
+                        out.insert(Snowflake(id));
+                    }
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Users you have a known one-to-one DM channel with.
+    pub fn dm_partners(&self) -> Result<std::collections::BTreeSet<Snowflake>> {
+        let mut out = std::collections::BTreeSet::new();
+        for c in self.channels()? {
+            if c.kind == channel_type::DM
+                && let Some(v) = self.channel_view(c.id)?
+            {
+                out.extend(v.recipients.iter().map(|u| u.id));
+            }
+        }
+        Ok(out)
+    }
+
     /// Messages (in DMs and group DMs) whose latest revision has reactions.
     pub fn messages_with_reactions(&self) -> Result<Vec<(Snowflake, Snowflake)>> {
         let mut stmt = self.conn.prepare(

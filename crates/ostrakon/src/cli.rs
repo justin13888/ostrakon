@@ -95,6 +95,19 @@ pub enum Cmd {
         #[arg(long = "guild", hide = true)]
         guilds: Vec<Snowflake>,
     },
+    /// Find closed DMs (not in your DM list) via read-only lookups of every
+    /// known user and the DM-wide search. Nothing is opened on Discord.
+    FindClosedDms {
+        /// Skip the per-user DM lookups.
+        #[arg(long)]
+        no_lookup: bool,
+        /// Skip the DM-wide search for your own messages.
+        #[arg(long)]
+        no_search: bool,
+        /// Stop the search after this many pages (25 messages each).
+        #[arg(long)]
+        max_search_pages: Option<u32>,
+    },
     /// List known channels.
     Channels,
     /// Fetch messages (+media) into staging, incrementally.
@@ -619,6 +632,41 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 eprintln!("skipped (newer format; upgrade ostrakon): {v}");
             }
         },
+        Cmd::FindClosedDms {
+            no_lookup,
+            no_search,
+            max_search_pages,
+        } => {
+            let opts = engine::closed::ClosedDmOptions {
+                lookup: !no_lookup,
+                search: !no_search,
+                max_search_pages,
+            };
+            let r = with_client(&ws, &net, |c| {
+                engine::closed::find_closed_dms(&ws, c, &opts, &rep)
+            })?;
+            println!(
+                "{} users looked up: {} closed DMs found",
+                r.looked_up,
+                r.found_by_lookup.len()
+            );
+            println!(
+                "DM search: {} pages{}{}: {} more conversations found",
+                r.search_pages,
+                r.search_total
+                    .map(|t| format!(" of {} of your messages", t))
+                    .unwrap_or_default(),
+                if r.search_finished {
+                    " (complete)"
+                } else {
+                    " (stopped early)"
+                },
+                r.found_by_search.len()
+            );
+            if !(r.found_by_lookup.is_empty() && r.found_by_search.is_empty()) {
+                println!("Next: `fetch --all-dms --reactions`, then `select` and `commit`.");
+            }
+        },
         Cmd::Audit { all } => print_audit(&engine::audit::audit(&ws)?, all),
         Cmd::Gaps => {
             let gaps = ws.index.gaps()?;
@@ -767,6 +815,18 @@ fn print_audit(a: &engine::audit::Audit, all: bool) {
             "yes"
         } else {
             "no (run `people`)"
+        }
+    );
+    println!(
+        "{}closed DMs searched: {}",
+        if a.closed_dms_searched.is_some() {
+            "ok "
+        } else {
+            "!! "
+        },
+        match &a.closed_dms_searched {
+            Some(t) => format!("lookups and DM-wide search completed {t}"),
+            None => "not yet (`find-closed-dms`)".into(),
         }
     );
     println!(

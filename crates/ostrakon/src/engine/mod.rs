@@ -1,6 +1,7 @@
 //! The engine: every operation the CLI and TUI expose, independent of UI.
 
 pub mod audit;
+pub mod closed;
 pub mod commit;
 pub mod delete;
 pub mod discover;

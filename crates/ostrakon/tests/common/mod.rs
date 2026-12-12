@@ -18,6 +18,12 @@ use wiremock::matchers::any;
 pub const ME: u64 = 1000;
 pub const FRIEND: u64 = 2000;
 pub const DM: u64 = 3000;
+/// A friend-of-friend with a closed DM (known only as a mutual friend).
+pub const OLD: u64 = 4000;
+/// The closed DM with OLD.
+pub const CLOSED_DM: u64 = 3100;
+/// A closed group DM, findable only through the DM-wide search.
+pub const CLOSED_GROUP: u64 = 3200;
 
 pub struct Quiet;
 impl Reporter for Quiet {
@@ -35,6 +41,10 @@ pub struct State {
     pub on_delete: Vec<(u64, Value)>,
     /// Reactor-list requests seen: (emoji path segment, type).
     pub reaction_requests: Vec<(String, String)>,
+    /// Every request: (method, path).
+    pub requests: Vec<(String, String)>,
+    /// DM-search request bodies.
+    pub search_bodies: Vec<Value>,
 }
 
 /// Reactions for a message: 👍 (2 normal), custom :party: (1 normal + 1
@@ -109,6 +119,46 @@ impl Respond for Fake {
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
         let ok = |v: Value| ResponseTemplate::new(200).set_body_json(v);
+        st.requests
+            .push((req.method.as_str().to_owned(), path.clone()));
+        if req.method.as_str() == "POST" && path == "/users/@me/messages/search/tabs" {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let first = body["tabs"]["messages"].get("cursor").is_none();
+            st.search_bodies.push(body);
+            return ok(if first {
+                json!({"analytics_id": "a", "doing_deep_historical_index": false, "tabs": {"messages": {
+                    "messages": [[{"id": "70", "channel_id": CLOSED_GROUP.to_string(), "type": 0, "content": "old group"}]],
+                    "channels": [{"id": CLOSED_GROUP.to_string(), "type": 3}],
+                    "cursor": {"timestamp": "1", "type": "timestamp"}, "total_results": 2, "time_spent_ms": 1}}})
+            } else {
+                json!({"analytics_id": "a", "doing_deep_historical_index": false, "tabs": {"messages": {
+                    "messages": [[{"id": "80", "channel_id": DM.to_string(), "type": 0, "content": "x"}]],
+                    "channels": [], "cursor": null, "total_results": 2, "time_spent_ms": 1}}})
+            });
+        }
+        if let Some(u) = path.strip_prefix("/users/@me/dms/") {
+            return if u == OLD.to_string() {
+                ok(
+                    json!({"id": CLOSED_DM.to_string(), "type": 1, "last_message_id": null, "flags": 0,
+                          "recipients": [user(OLD, "oldfriend")]}),
+                )
+            } else if u == FRIEND.to_string() {
+                ok(
+                    json!({"id": DM.to_string(), "type": 1, "last_message_id": null, "flags": 0,
+                          "recipients": [user(FRIEND, "friend")]}),
+                )
+            } else {
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({"message": "Unknown Channel", "code": 10003}))
+            };
+        }
+        if path == format!("/channels/{CLOSED_GROUP}") {
+            return ok(
+                json!({"id": CLOSED_GROUP.to_string(), "type": 3, "last_message_id": null, "flags": 0,
+                             "name": "old group", "owner_id": FRIEND.to_string(),
+                             "recipients": [user(FRIEND, "friend")]}),
+            );
+        }
         if req.method.as_str() == "DELETE" {
             let id: u64 = path
                 .rsplit('/')
@@ -155,7 +205,7 @@ impl Respond for Fake {
                 "user": user(FRIEND, "friend"),
                 "user_profile": {"bio": "hello from my bio", "pronouns": "they/them"},
                 "connected_accounts": [{"type": "github", "id": "9", "name": "friendgh", "verified": true}],
-                "mutual_guilds": [], "mutual_friends": [], "legacy_username": "friend#0001"
+                "mutual_guilds": [], "mutual_friends": [user(OLD, "oldfriend")], "legacy_username": "friend#0001"
             })),
             "/files/photo.png" => {
                 ResponseTemplate::new(200).set_body_raw(b"PNGBYTES!".to_vec(), "image/png")
