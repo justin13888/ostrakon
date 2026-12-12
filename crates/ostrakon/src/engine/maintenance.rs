@@ -150,5 +150,7 @@ pub fn import_package(
         sink.checkpoint()?;
         rep.progress("package channels", i as u64 + 1, Some(total));
     }
+    ws.index
+        .set_meta("package_imported_at", &jiff::Timestamp::now().to_string())?;
     Ok(n)
 }

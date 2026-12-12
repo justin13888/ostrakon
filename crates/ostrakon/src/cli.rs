@@ -196,6 +196,12 @@ pub enum Cmd {
     Reindex,
     /// Show fields/types the strict models do not cover yet.
     Gaps,
+    /// List everything in scope not yet captured and sealed (no network).
+    Audit {
+        /// List every item, not just the first few per section.
+        #[arg(long)]
+        all: bool,
+    },
     /// Archive statistics.
     Stats,
     /// Export the current message view (derived, not archival).
@@ -609,6 +615,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 eprintln!("skipped (newer format; upgrade ostrakon): {v}");
             }
         },
+        Cmd::Audit { all } => print_audit(&engine::audit::audit(&ws)?, all),
         Cmd::Gaps => {
             let gaps = ws.index.gaps()?;
             if gaps.is_empty() {
@@ -670,6 +677,117 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Tui => crate::tui::run(ws, net)?,
     }
     Ok(())
+}
+
+fn print_audit(a: &engine::audit::Audit, all: bool) {
+    let limit = if all { usize::MAX } else { 5 };
+    fn section<T>(title: &str, items: &[T], limit: usize, show: impl Fn(&T) -> String) {
+        let mark = if items.is_empty() { "ok " } else { "!! " };
+        println!("{mark}{title}: {}", items.len());
+        for i in items.iter().take(limit) {
+            println!("      {}", show(i));
+        }
+        if items.len() > limit {
+            println!(
+                "      … {} more (--all lists everything)",
+                items.len() - limit
+            );
+        }
+    }
+    println!(
+        "Conversations in scope (DMs, group DMs): {}",
+        a.conversations
+    );
+    section(
+        "conversations not fully fetched",
+        &a.conversations_incomplete,
+        limit,
+        |(id, n, r)| format!("{n} ({id}): {r}"),
+    );
+    println!(
+        "{}messages not archived (latest revision unsealed): {}",
+        if a.messages_unsealed == 0 {
+            "ok "
+        } else {
+            "!! "
+        },
+        a.messages_unsealed
+    );
+    section(
+        "record types with unsealed records",
+        &a.unsealed,
+        limit,
+        |(t, n)| format!("{t}: {n}"),
+    );
+    section(
+        "media not downloaded",
+        &a.media_missing,
+        limit,
+        |(m, k, r)| format!("message {m} {r}: {k}"),
+    );
+    println!(
+        "    media gone at the source (refusal recorded, cannot be captured): {}",
+        a.media_unavailable.len()
+    );
+    for (m, k, r) in a.media_unavailable.iter().take(limit) {
+        println!("      message {m} {r}: {k}");
+    }
+    println!("Messages with reactions: {}", a.messages_with_reactions);
+    section(
+        "reactor lists not captured",
+        &a.reactors_missing,
+        limit,
+        |(m, p)| format!("message {m}: {p}"),
+    );
+    println!("People you talk to: {}", a.people);
+    section(
+        "profiles never fetched",
+        &a.profiles_never_fetched,
+        limit,
+        |id| id.to_string(),
+    );
+    println!(
+        "    profiles Discord refused (recorded): {}",
+        a.profiles_unavailable.len()
+    );
+    section(
+        "current profile pictures not archived",
+        &a.avatars_missing,
+        limit,
+        |id| id.to_string(),
+    );
+    println!(
+        "{}private notes captured: {}",
+        if a.notes_captured { "ok " } else { "!! " },
+        if a.notes_captured {
+            "yes"
+        } else {
+            "no (run `people`)"
+        }
+    );
+    println!(
+        "{}closed DMs: {}",
+        if a.package_imported.is_some() {
+            "ok "
+        } else {
+            "!! "
+        },
+        match &a.package_imported {
+            Some(t) => format!("data package imported {t}"),
+            None => "unknown until a Discord data package is imported (`import-package`)".into(),
+        }
+    );
+    println!(
+        "{}strict-model gaps: {}",
+        if a.model_gaps == 0 { "ok " } else { "!! " },
+        a.model_gaps
+    );
+    println!();
+    if a.complete() {
+        println!("COMPLETE: everything in scope is captured and sealed.");
+    } else {
+        println!("INCOMPLETE: see the !! lines above.");
+    }
 }
 
 fn is_locked(e: &anyhow::Error) -> bool {

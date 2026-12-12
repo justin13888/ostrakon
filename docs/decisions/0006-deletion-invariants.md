@@ -17,7 +17,14 @@ A message may be deleted only if **all** of these hold immediately before its
    message in each reply (`referenced_message`). Deleting the original
    before its replies are archived would leave those replies pointing at
    nothing, with no copy of what they answered.
-4. Discord allows it (`Deletability`): the type is deletable per Discord's
+4. Who reacted is archived: for every reaction on its latest revision, each
+   reactor list (normal and super) whose `count_details` count is not zero
+   has a sealed `discord.reaction_users` record with `complete: true` and as
+   many users as that count. Deleting a message deletes its reactions, so
+   reactor lists that were never read are lost. The deletion cycle does not
+   fetch them; `fetch --refresh --reactions` does, and the plan blocks the
+   message until they are sealed. (Revised 2026-12-12: capture everything.)
+5. Discord allows it (`Deletability`): the type is deletable per Discord's
    message-type table, and the account authored it. Others' messages in DMs
    and group DMs are never deletable; group-DM owners cannot delete them
    either.

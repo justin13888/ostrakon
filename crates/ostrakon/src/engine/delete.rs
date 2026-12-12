@@ -142,6 +142,9 @@ pub fn archive_invariant(ws: &Workspace, m: &MessageRow) -> anyhow::Result<Resul
     if let Some(r) = unarchived_replies(ws, m)?.first() {
         return Ok(Err(format!("reply {r} is not archived")));
     }
+    if let Some(p) = ws.index.reactor_gaps(m.channel_id, m.id)?.first() {
+        return Ok(Err(format!("who reacted is not archived: {p}")));
+    }
     Ok(Ok(()))
 }
 
@@ -169,6 +172,10 @@ pub fn plan(ws: &Workspace, ids: &[Snowflake], allow_moderation: bool) -> anyhow
             Verdict::Blocked("not a DM or group DM (out of scope)".into())
         } else if !m.sealed_any {
             Verdict::Blocked("not archived".into())
+        } else if let Some(p) = ws.index.reactor_gaps(m.channel_id, m.id)?.first() {
+            // Reactor lists are fetched by `fetch --refresh --reactions`,
+            // not by the deletion cycle: block until they are archived.
+            Verdict::Blocked(format!("who reacted is not archived: {p}"))
         } else {
             let d = deletability(me.0, m.author_id.0, m.kind, ckind, false);
             if d.allowed(allow_moderation) {

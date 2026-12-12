@@ -532,6 +532,121 @@ fn reactors_are_captured_and_failures_reported() -> R {
     Ok(())
 }
 
+/// Who reacted is part of "everything captured": a message whose reactor
+/// list could not be read is never deleted, even if it was otherwise
+/// archived, and the audit names what is missing.
+#[test]
+fn missing_reactors_block_deletion_and_show_in_audit() -> R {
+    let (_rt, server, state) = start()?;
+    {
+        let mut st = state.lock().map_err(|_| "lock")?;
+        if let Some(m) = st.messages.get_mut(&10) {
+            m["reactions"] = reactions();
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let mut ws = Workspace::open(&dir.path().join("archive"))?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    let client = Client::new(cfg)?;
+    let q = Quiet;
+    engine::discover::discover(&ws, &client, &Default::default(), &q)?;
+
+    // Before anything is fetched or sealed the audit is not complete.
+    let a = engine::audit::audit(&ws)?;
+    assert!(!a.complete());
+    assert!(!a.notes_captured);
+
+    let opts = engine::fetch::FetchOptions {
+        reactions: true,
+        ..Default::default()
+    };
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &opts, &q)?;
+    engine::people::fetch_people(&ws, &client, &q)?;
+    let all: Vec<Snowflake> = [10, 20, 30, 40, 50].into_iter().map(Snowflake).collect();
+    ws.index.set_mark(&all, Mark::Archive, true)?;
+    engine::commit::commit(&mut ws, "all", &q)?;
+
+    let a = engine::audit::audit(&ws)?;
+    assert_eq!(a.messages_unsealed, 0);
+    assert!(a.unsealed.is_empty(), "{:?}", a.unsealed);
+    assert!(a.media_missing.is_empty(), "{:?}", a.media_missing);
+    assert!(a.notes_captured);
+    assert!(a.profiles_never_fetched.is_empty());
+    assert_eq!(a.messages_with_reactions, 1);
+    assert_eq!(
+        a.reactors_missing,
+        vec![(Snowflake(10), "🔥: reactors not captured".to_owned())],
+        "only the unreadable list is missing"
+    );
+    assert!(a.package_imported.is_none());
+    assert!(!a.complete());
+
+    // Message 10 is mine and archived, but who reacted with 🔥 is not.
+    let plan = engine::delete::plan(&ws, &[Snowflake(10), Snowflake(50)], false)?;
+    let verdict = |id: u64| {
+        plan.items
+            .iter()
+            .find(|i| i.message.id == Snowflake(id))
+            .map(|i| i.verdict.clone())
+    };
+    assert!(
+        matches!(verdict(10), Some(Verdict::Blocked(r)) if r.contains("who reacted")),
+        "{:?}",
+        verdict(10)
+    );
+    assert!(matches!(verdict(50), Some(Verdict::Delete(_))));
+    let m10 = ws.index.message(Snowflake(10))?.ok_or("m10")?;
+    assert!(engine::delete::archive_invariant(&ws, &m10)?.is_err());
+    let d = engine::delete::execute(&ws, &client, &plan, &q)?;
+    assert_eq!(d.deleted, 1);
+    let deleted = state.lock().map_err(|_| "lock")?.deletes.clone();
+    assert_eq!(deleted, vec![50], "message 10 stays on Discord");
+    Ok(())
+}
+
+/// A download the server refuses is recorded, so the audit can tell media
+/// that is gone at the source from media that was never tried.
+#[test]
+fn refused_downloads_are_recorded_as_unavailable() -> R {
+    let (_rt, server, state) = start()?;
+    {
+        let mut st = state.lock().map_err(|_| "lock")?;
+        let gone = format!("{}/files/gone.png", st.base);
+        st.messages
+            .insert(60, message(60, FRIEND, "expired file", Some(&gone)));
+    }
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::open(&dir.path().join("archive"))?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    let client = Client::new(cfg)?;
+    let q = Quiet;
+    engine::discover::discover(&ws, &client, &Default::default(), &q)?;
+    let no_media = engine::fetch::FetchOptions {
+        fetch_media: false,
+        ..Default::default()
+    };
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &no_media, &q)?;
+    let a = engine::audit::audit(&ws)?;
+    assert_eq!(
+        a.media_missing.len(),
+        2,
+        "never tried: {:?}",
+        a.media_missing
+    );
+    assert!(a.media_unavailable.is_empty());
+
+    engine::fetch::retry_media(&ws, &client, &[Snowflake(DM)], &q)?;
+    let a = engine::audit::audit(&ws)?;
+    assert!(a.media_missing.is_empty(), "{:?}", a.media_missing);
+    assert_eq!(a.media_unavailable.len(), 1);
+    assert!(a.media_unavailable[0].1.contains("gone.png"));
+    Ok(())
+}
+
 /// While one process holds the write lock (e.g. a long fetch), the archive
 /// can still be viewed read-only, and nothing can be written through that view.
 #[test]

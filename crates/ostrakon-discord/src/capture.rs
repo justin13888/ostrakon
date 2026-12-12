@@ -966,8 +966,9 @@ impl<'a> Capturer<'a> {
         Ok(())
     }
 
-    /// `GET /users/{id}/profile`. Returns `false` if unavailable.
-    pub fn user_profile(&self, user: Snowflake, sink: &mut dyn Sink) -> Result<bool> {
+    /// `GET /users/{id}/profile`. Returns `Ok(None)` when captured, or the
+    /// HTTP status when Discord refused it (400, 403, 404).
+    pub fn user_profile(&self, user: Snowflake, sink: &mut dyn Sink) -> Result<Option<u16>> {
         let route = "/users/{user_id}/profile";
         match self.get_raw(
             &format!("/users/{user}/profile?with_mutual_guilds=true&with_mutual_friends=true"),
@@ -981,10 +982,10 @@ impl<'a> Capturer<'a> {
                     &req,
                     raw,
                 )?)?;
-                Ok(true)
+                Ok(None)
             },
             Err(CaptureError::Client(e)) if matches!(e.status(), Some(400 | 403 | 404)) => {
-                Ok(false)
+                Ok(e.status())
             },
             Err(e) => Err(e),
         }
@@ -1073,7 +1074,23 @@ impl<'a> Capturer<'a> {
             return Ok(None);
         }
         let res = self.fetch_blob_inner(url, &key, role, filename, sink);
-        if matches!(&res, Err(e) if !e.is_fatal()) {
+        if let Err(e) = &res
+            && !e.is_fatal()
+        {
+            // Refused by the server (gone, expired, forbidden): record it,
+            // so "unavailable at the source" is distinguishable from
+            // "never tried" or a transient failure.
+            if let CaptureError::Client(ce) = e
+                && let Some(status) = ce.status().filter(|s| (400..500).contains(s))
+            {
+                let env = self.authored(
+                    "observation.absent",
+                    format!("blob:{key}"),
+                    "cdn",
+                    &serde_json::json!({"event_id": ulid::Ulid::generate().to_string(), "reason": "download refused", "http_status": status}),
+                )?;
+                sink.emit(env)?;
+            }
             self.failed.borrow_mut().insert(key);
         }
         res

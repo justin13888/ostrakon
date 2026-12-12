@@ -247,6 +247,10 @@ pub struct PersonRow {
     pub avatar_sha: Option<String>,
     /// Archived banner blob.
     pub banner_sha: Option<String>,
+    /// Current avatar hash (CDN), if any.
+    pub avatar_hash: Option<String>,
+    /// Current banner hash (CDN), if any.
+    pub banner_hash: Option<String>,
     /// Relationship type (1 friend, 2 blocked, 3 incoming request, 4 outgoing request).
     pub relationship: Option<u8>,
     /// Your private nickname for them.
@@ -341,8 +345,10 @@ impl Index {
             id,
             username,
             global_name,
-            avatar_sha: sha("avatars", avatar)?,
-            banner_sha: sha("banners", banner)?,
+            avatar_sha: sha("avatars", avatar.clone())?,
+            banner_sha: sha("banners", banner.clone())?,
+            avatar_hash: avatar,
+            banner_hash: banner,
             relationship: rel.and_then(|k| u8::try_from(k).ok()),
             nickname,
             since,
@@ -379,6 +385,123 @@ impl Index {
         }
         out.retain(|u| Some(*u) != me);
         Ok(out)
+    }
+
+    /// Messages (in DMs and group DMs) whose latest revision has reactions.
+    pub fn messages_with_reactions(&self) -> Result<Vec<(Snowflake, Snowflake)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.channel_id, m.id FROM messages m JOIN records r ON r.id = m.record_id
+             JOIN channels c ON c.id = m.channel_id
+             WHERE c.kind IN (1, 3) AND instr(r.line, '\"reactions\":[{') > 0 ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((uid(r.get(0)?), uid(r.get(1)?))))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Reactor lists that the latest revision of a message calls for but
+    /// that are not captured completely and sealed: one line per problem.
+    /// A list is complete when its latest record says `complete: true` and
+    /// holds as many users as the message's `count_details` reports.
+    pub fn reactor_gaps(&self, channel: Snowflake, id: Snowflake) -> Result<Vec<String>> {
+        let Some((latest, _)) = self.message_revisions(channel, id)?.pop() else {
+            return Ok(vec![]);
+        };
+        let v: serde_json::Value = serde_json::from_str(latest.data.get())?;
+        let mut out = Vec::new();
+        let Some(reactions) = v.get("reactions").and_then(|r| r.as_array()) else {
+            return Ok(out);
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT line, sealed FROM records WHERE type = 'discord.reaction_users' AND key = ?1
+             ORDER BY observed_at DESC, id DESC LIMIT 1",
+        )?;
+        for r in reactions {
+            let e = &r["emoji"];
+            let name = e["name"].as_str().unwrap_or("?").to_owned();
+            let ident = match e["id"].as_str() {
+                Some(i) => i.to_owned(),
+                None => name.clone(),
+            };
+            let cd = &r["count_details"];
+            let passes = [(false, cd["normal"].as_u64()), (true, cd["burst"].as_u64())];
+            for (burst, expected) in passes {
+                if expected == Some(0) {
+                    continue;
+                }
+                let label = format!("{name}{}", if burst { " (super)" } else { "" });
+                let key = format!(
+                    "discord:reaction_users:{channel}:{id}:{ident}{}",
+                    if burst { ":burst" } else { "" }
+                );
+                let row: Option<(String, bool)> = stmt
+                    .query_row([&key], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+                    .optional()?;
+                let Some((line, sealed)) = row else {
+                    // Without count_details a super-reaction list may simply be empty.
+                    if !(burst && expected.is_none()) {
+                        out.push(format!("{label}: reactors not captured"));
+                    }
+                    continue;
+                };
+                let env = Envelope::from_line(&line)?;
+                let d: serde_json::Value = serde_json::from_str(env.data.get())?;
+                let n = d["users"].as_array().map_or(0, Vec::len) as u64;
+                if d["complete"].as_bool() != Some(true) {
+                    out.push(format!("{label}: reactor list incomplete ({n} read)"));
+                } else if expected.is_some_and(|x| x != n) {
+                    out.push(format!(
+                        "{label}: {n} reactors captured, message shows {}",
+                        expected.unwrap_or(0)
+                    ));
+                } else if !sealed {
+                    out.push(format!("{label}: reactors captured but not archived"));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Media of DM / group-DM messages that was never downloaded:
+    /// (message, url key, role).
+    pub fn missing_media(&self) -> Result<Vec<(Snowflake, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, mb.url_key, mb.role FROM messages m JOIN message_blobs mb ON mb.message_id = m.id
+             JOIN channels c ON c.id = m.channel_id LEFT JOIN blobs b ON b.url_key = mb.url_key
+             WHERE c.kind IN (1, 3) AND mb.role != 'avatar' AND b.url_key IS NULL ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((uid(r.get(0)?), r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Downloaded media whose blob record is not yet sealed.
+    pub fn unsealed_blobs(&self) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM blobs b JOIN records r ON r.id = b.record_id WHERE r.sealed = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Unsealed records by type.
+    pub fn unsealed_by_type(&self) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT type, COUNT(*) FROM records WHERE sealed = 0 GROUP BY type ORDER BY type",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The last recorded absence for `key`: (observed_at, reason).
+    pub fn absence(&self, key: &str) -> Result<Option<(String, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT observed_at, reason FROM absences WHERE key = ?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Ids of every bundle at least one indexed record came from.
