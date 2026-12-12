@@ -14,7 +14,7 @@ use crate::fingerprint::fingerprint;
 use crate::sha::sha256_hex;
 
 /// A record envelope (FORMAT.md §5).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Envelope {
     /// Envelope version.
     pub v: u32,
@@ -39,6 +39,52 @@ pub struct Envelope {
     pub ws_normalized: bool,
     /// The verbatim payload.
     pub data: Box<RawValue>,
+    /// `observed_at` exactly as read, when it is not in the fixed form
+    /// (records written before 2026-12-12 carry other RFC 3339 precisions).
+    /// Written back verbatim so such records are never altered.
+    #[serde(skip)]
+    observed_at_text: Option<String>,
+}
+
+impl Serialize for Envelope {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Out<'a> {
+            v: u32,
+            #[serde(rename = "type")]
+            record_type: &'a str,
+            key: &'a str,
+            observed_at: &'a str,
+            source: &'a Value,
+            raw_sha256: &'a str,
+            fingerprint: &'a str,
+            fp_alg: &'a str,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            ws_normalized: bool,
+            data: &'a RawValue,
+        }
+        let fixed;
+        let observed_at = match &self.observed_at_text {
+            Some(t) => t.as_str(),
+            None => {
+                fixed = format_ts(self.observed_at);
+                fixed.as_str()
+            },
+        };
+        Out {
+            v: self.v,
+            record_type: &self.record_type,
+            key: &self.key,
+            observed_at,
+            source: &self.source,
+            raw_sha256: &self.raw_sha256,
+            fingerprint: &self.fingerprint,
+            fp_alg: &self.fp_alg,
+            ws_normalized: self.ws_normalized,
+            data: &self.data,
+        }
+        .serialize(s)
+    }
 }
 
 /// Identity of an observation: `(type, key, fingerprint)`.
@@ -88,6 +134,7 @@ impl Envelope {
             source,
             ws_normalized,
             data,
+            observed_at_text: None,
         })
     }
 
@@ -126,12 +173,20 @@ impl Envelope {
         #[derive(Deserialize)]
         struct V {
             v: u32,
+            #[serde(default)]
+            observed_at: Option<String>,
         }
         let v: V = serde_json::from_str(line).map_err(|e| Error::json("envelope parse", e))?;
         if v.v != ENVELOPE_VERSION {
             return Err(Error::UnsupportedVersion(format!("envelope v{}", v.v)));
         }
-        let env: Self = serde_json::from_str(line).map_err(|e| Error::json("envelope parse", e))?;
+        let mut env: Self =
+            serde_json::from_str(line).map_err(|e| Error::json("envelope parse", e))?;
+        if let Some(t) = v.observed_at
+            && t != format_ts(env.observed_at)
+        {
+            env.observed_at_text = Some(t);
+        }
         // Accept only lines this reader can write back byte for byte: an
         // envelope field it does not know (added by a newer writer without a
         // version bump, which FORMAT.md forbids) or any other difference is
@@ -255,6 +310,29 @@ mod tests {
         assert!(line.contains(r#""observed_at":"2026-12-06T12:00:00.100000Z""#));
         assert!(line.ends_with(r#""data":{"s":"\ud800"}}"#), "{line}");
         Envelope::from_line(&line)?.verify_raw()?;
+        Ok(())
+    }
+
+    /// Records sealed before 2026-12-12 carry nanosecond (or other) RFC 3339
+    /// precision: they must read, and write back byte for byte.
+    #[test]
+    fn older_timestamp_precisions_read_and_round_trip() -> Result<()> {
+        for ts in [
+            "2026-12-12T01:05:11.413562228Z",
+            "2026-12-12T01:05:11Z",
+            "2026-12-12T01:05:11.4Z",
+        ] {
+            let line = format!(
+                r#"{{"v":1,"type":"discord.user_profile","key":"discord:user_profile:1","observed_at":"{ts}","source":{{"api":10,"method":"GET","route":"/users/{{user_id}}/profile"}},"raw_sha256":"x","fingerprint":"y","fp_alg":"z","data":{{"a":1}}}}"#
+            );
+            let env = Envelope::from_line(&line)?;
+            assert_eq!(env.to_line()?, line);
+            assert_eq!(
+                env.observed_at,
+                ts.parse::<Timestamp>()
+                    .map_err(|e| Error::Integrity(e.to_string()))?
+            );
+        }
         Ok(())
     }
 

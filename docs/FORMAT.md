@@ -142,8 +142,8 @@ without re-serialising.
 | `v` | envelope version. This document defines `1`. |
 | `type` | record type (§5.1). Namespaced, `<namespace>.<name>`. |
 | `key` | stable identity of the observed *thing* (not the observation). |
-| `observed_at` | when the observation was made: exactly `YYYY-MM-DDTHH:MM:SS.ffffffZ` (UTC, six fractional digits), so the strings sort chronologically. |
-| `source` | provenance (object; readers ignore unknown members). All members describe **the one request whose response contains `data`**. `method`: HTTP method, or `-` for records the tool authored. `route`: the platform route template with ids replaced by `{name}`, or `cdn` for a media download. `api`: platform API version. `path`: the exact request path and query (for `cdn`: the `url_key`, §7). `pages`: for a record the tool assembled from several requests, every request's path in order (`path`/`http_status`/`date` then describe the first path and the last response). `http_status`, `date` (the server's `Date` header verbatim). `account`: id of the account that made the request. `tool`: the capturing build, `<name> <version>[+<git sha>[-dirty]]`; absent in records captured before 2026-12-12. `representation` (default `full`): `full` = the object from its own endpoint or a full listing; `partial` = a reduced listing form; `embedded` = a sub-object copied byte-for-byte out of another record, named by `embedded_in` (key) and `pointer` (RFC 6901); `search_hit` = an element of a search result. |
+| `observed_at` | when the observation was made: exactly `YYYY-MM-DDTHH:MM:SS.ffffffZ` (UTC, six fractional digits), so the strings sort chronologically. Records written before 2026-12-12 may carry another RFC 3339 UTC precision (e.g. nine fractional digits); readers MUST accept those, compare them as instants rather than strings, and keep the text unchanged. |
+| `source` | provenance (object; readers ignore unknown members). All members describe **the one request whose response contains `data`**. `method`: HTTP method, or `-` for records the tool authored. `route`: the platform route template with ids replaced by `{name}`, or `cdn` for a media download. `api`: platform API version. `path`: the exact request path and query (for `cdn`: the `url_key`, §7). `pages`: for a record the tool assembled from several requests, every request's path in order (`path`/`http_status`/`date` then describe the first path and the last response). `http_status`, `date` (the server's `Date` header verbatim). `account`: id of the account that made the request. `tool`: the capturing build, `<name> <version>[+<git sha>[-dirty]]`. Records captured before 2026-12-12 may lack `tool`, `path`, `pages`, `http_status`, `date` and `account`. `representation` (default `full`): `full` = the object from its own endpoint or a full listing; `partial` = a reduced listing form; `embedded` = a sub-object copied byte-for-byte out of another record, named by `embedded_in` (key) and `pointer` (RFC 6901); `search_hit` = an element of a search result. |
 | `raw_sha256` | SHA-256 of the exact bytes of `data` as they appear in the line. |
 | `fingerprint` | SHA-256 of the canonical form of `data` (§5.2). |
 | `fp_alg` | name of the fingerprint algorithm; `raw-sha256` when `data` cannot be canonicalised (then `fingerprint` = `raw_sha256`). |
@@ -156,7 +156,8 @@ breaks, the writer removes all whitespace outside string literals and sets
 
 The envelope members are exactly those above. Adding one requires a new `v`.
 A reader that finds a line it cannot write back byte for byte (an unknown
-member, or any other difference) MUST treat it as an unknown version: skip it,
+member, or any other difference beyond the older `observed_at` precisions
+above, which it keeps verbatim) MUST treat it as an unknown version: skip it,
 report it, and never re-seal or rewrite it. Re-sealing a record from staging
 therefore always copies its bytes unchanged.
 
@@ -165,7 +166,7 @@ therefore always copies its bytes unchanged.
 | type | key | data |
 |---|---|---|
 | `discord.user` | `discord:user:<id>` | Discord user object |
-| `discord.user_profile` | `discord:user_profile:<account>:<id>` | `GET /users/{id}/profile` response (viewer-relative: mutuals) |
+| `discord.user_profile` | `discord:user_profile:<account>:<id>` (before 2026-12-12 also `discord:user_profile:<id>`, account unrecorded) | `GET /users/{id}/profile` response (viewer-relative: mutuals) |
 | `discord.relationship` | `discord:relationship:<account>:<user id>` | relationship object |
 | `discord.notes` | `discord:notes:<account>` | `GET /users/@me/notes` response, verbatim: an object mapping user id → the account's private note on that user (absent before 2026-12-12). Each record is the whole map at `observed_at`; a user missing from a later map had their note removed. |
 | `discord.guild` | `discord:guild:<id>` | guild object |
