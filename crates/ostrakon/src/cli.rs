@@ -832,6 +832,13 @@ fn print_audit(a: &engine::audit::Audit, all: bool) {
         limit,
         |(m, p)| format!("message {m}: {p}"),
     );
+    println!(
+        "    reactor lists of messages already deleted (cannot be captured): {}",
+        a.reactors_lost.len()
+    );
+    for (m, p) in a.reactors_lost.iter().take(limit) {
+        println!("      message {m}: {p}");
+    }
     println!("People you talk to: {}", a.people);
     section(
         "profiles never fetched",

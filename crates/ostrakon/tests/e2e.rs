@@ -603,6 +603,17 @@ fn missing_reactors_block_deletion_and_show_in_audit() -> R {
     assert_eq!(d.deleted, 1);
     let deleted = state.lock().map_err(|_| "lock")?.deletes.clone();
     assert_eq!(deleted, vec![50], "message 10 stays on Discord");
+
+    // Someone else deletes message 10 before its reactors were captured:
+    // the list is lost, reported as such, and no longer counted as missing.
+    state.lock().map_err(|_| "lock")?.messages.remove(&10);
+    engine::live::check_live(&ws, &client, &[Snowflake(10)], &q)?;
+    let a = engine::audit::audit(&ws)?;
+    assert!(a.reactors_missing.is_empty(), "{:?}", a.reactors_missing);
+    assert_eq!(
+        a.reactors_lost,
+        vec![(Snowflake(10), "🔥: reactors not captured".to_owned())]
+    );
     Ok(())
 }
 

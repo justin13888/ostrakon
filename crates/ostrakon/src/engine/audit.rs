@@ -28,6 +28,9 @@ pub struct Audit {
     pub messages_with_reactions: u64,
     /// Reactor lists not captured completely: (message, problem).
     pub reactors_missing: Vec<(Snowflake, String)>,
+    /// Reactor lists of messages already gone from Discord (deleted before
+    /// they were captured): cannot be captured any more.
+    pub reactors_lost: Vec<(Snowflake, String)>,
     /// People you talk to.
     pub people: u64,
     /// People with no profile and no record that Discord refused it.
@@ -101,8 +104,17 @@ pub fn audit(ws: &Workspace) -> anyhow::Result<Audit> {
     let reacted = ws.index.messages_with_reactions()?;
     a.messages_with_reactions = reacted.len() as u64;
     for (channel, id) in reacted {
+        // Gone from Discord: its reactors can no longer be read.
+        let gone = ws
+            .index
+            .absence(&format!("discord:message:{channel}:{id}"))?
+            .is_some();
         for p in ws.index.reactor_gaps(channel, id)? {
-            a.reactors_missing.push((id, p));
+            if gone {
+                a.reactors_lost.push((id, p));
+            } else {
+                a.reactors_missing.push((id, p));
+            }
         }
     }
     for id in ws.index.people()? {
