@@ -1,5 +1,7 @@
 # ostrakon
 
+[![HAI Scale: A1 — Mostly automated](https://haiscale.amolven.com/badge/A1.svg)](https://haiscale.amolven.com/A1/)
+
 Archive your Discord account so it can still be read a century from now, then
 delete what you choose. ostrakon keeps incremental, idempotent archives of your
 DMs and group DMs, with their attachments, reactions, edits and the people you
