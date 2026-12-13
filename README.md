@@ -69,8 +69,13 @@ ostrakon export parquet messages.parquet      # derived, for analysis
 ostrakon pack archive.tar.zst                 # cold-storage copy of the archival parts
 ```
 
-Run `ostrakon --help` for everything, including `gaps`, `stats`, `reindex`,
-`gc` and `import-package`.
+Run `ostrakon --help` for everything, including `audit`, `find-closed-dms`,
+`gaps`, `stats`, `reindex`, `gc` and `import-package`.
+
+**Everything resumes.** Stop any command at any time (Ctrl-C, network loss,
+crash). Running the same command again continues where it stopped and repeats
+no finished work. `ostrakon jobs` lists interrupted work; `ostrakon jobs
+--discard` starts it over.
 
 ## What is archived
 

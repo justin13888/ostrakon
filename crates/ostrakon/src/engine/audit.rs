@@ -44,6 +44,8 @@ pub struct Audit {
     pub closed_dms_searched: Option<String>,
     /// Fields or types the strict models do not cover yet.
     pub model_gaps: u64,
+    /// Jobs that were interrupted (or are running) and must be resumed.
+    pub unfinished_jobs: Vec<ostrakon_index::JobRow>,
 }
 
 impl Audit {
@@ -62,6 +64,7 @@ impl Audit {
             && self.package_imported.is_some()
             && self.closed_dms_searched.is_some()
             && self.model_gaps == 0
+            && self.unfinished_jobs.is_empty()
     }
 }
 
@@ -128,5 +131,6 @@ pub fn audit(ws: &Workspace) -> anyhow::Result<Audit> {
     };
     a.package_imported = ws.index.meta("package_imported_at")?;
     a.closed_dms_searched = ws.index.meta("closed_dms_searched_at")?;
+    a.unfinished_jobs = ws.index.unfinished_jobs()?;
     Ok(a)
 }

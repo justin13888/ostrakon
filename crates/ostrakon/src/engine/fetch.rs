@@ -10,12 +10,12 @@ use ostrakon_discord::client::Client;
 use ostrakon_discord::model::view::ChannelView;
 use ostrakon_discord::model::view::MessageView;
 use ostrakon_discord::model::view::channel_type;
-use ostrakon_index::MessageFilter;
 
 use super::Reporter;
 use super::StagingSink;
 use super::Workspace;
 use super::discover::can_read;
+use super::job::Job;
 
 /// Fetch options.
 #[derive(Debug, Clone, Copy)]
@@ -99,54 +99,95 @@ pub fn fetch_channel(
     opts: &FetchOptions,
     rep: &dyn Reporter,
 ) -> anyhow::Result<u64> {
+    fetch_channel_in(ws, cap, channel, opts, None, rep)
+}
+
+/// Re-page a whole channel, newest first. Each page covers the ids from its
+/// oldest message up to the previous page's oldest; anything held in that
+/// range but not returned is recorded as absent, page by page, so a resumed
+/// refresh needs nothing from the interrupted one but its position.
+fn refresh_channel(
+    ws: &Workspace,
+    cap: &Capturer<'_>,
+    channel: Snowflake,
+    opts: &FetchOptions,
+    mut job: Option<&mut Job<'_>>,
+    rep: &dyn Reporter,
+) -> anyhow::Result<u64> {
+    let mut sink = ws.sink()?;
+    let key = channel.to_string();
+    let mut cursor = match &job {
+        Some(j) => j.state()?["refresh_at"][&key]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map_or(Cursor::Latest, |b| Cursor::Before(Snowflake(b))),
+        None => Cursor::Latest,
+    };
+    if let Cursor::Before(b) = cursor {
+        rep.log(format!("  continuing refresh below message {b}"));
+    }
+    let mut seen = 0u64;
+    let mut pages = 0u32;
+    loop {
+        let page = cap.message_page(channel, cursor, &mut sink)?;
+        pages += 1;
+        seen += page.messages.len() as u64;
+        after_page(cap, &page, opts, &mut sink, rep)?;
+        let Some(o) = page.oldest() else { break };
+        let hi = match cursor {
+            Cursor::Before(b) => Some(b),
+            _ => None,
+        };
+        let present: std::collections::HashSet<Snowflake> =
+            page.messages.iter().map(|m| m.id).collect();
+        for id in ws
+            .index
+            .message_ids_between(channel, o, hi)?
+            .into_iter()
+            .filter(|id| !present.contains(id))
+        {
+            let env = cap.authored(
+                "observation.absent",
+                format!("discord:message:{channel}:{id}"),
+                "/channels/{channel_id}/messages",
+                &serde_json::json!({"event_id": ulid::Ulid::generate().to_string(), "reason": "not returned by full channel re-page", "http_status": 200}),
+            )?;
+            ostrakon_discord::capture::Sink::emit(&mut sink, env)?;
+        }
+        sink.checkpoint()?;
+        cursor = Cursor::Before(o);
+        if let Some(j) = job.as_deref_mut() {
+            let mut st = j.state()?;
+            st["refresh_at"][&key] = serde_json::json!(o.to_string());
+            j.save(&st)?;
+        }
+        rep.progress("refresh", seen, None);
+        if page.messages.len() < 100
+            || opts.max_pages.is_some_and(|m| pages >= m)
+            || opts.since.is_some_and(|s| o < s)
+        {
+            break;
+        }
+    }
+    Ok(seen)
+}
+
+fn fetch_channel_in(
+    ws: &Workspace,
+    cap: &Capturer<'_>,
+    channel: Snowflake,
+    opts: &FetchOptions,
+    job: Option<&mut Job<'_>>,
+    rep: &dyn Reporter,
+) -> anyhow::Result<u64> {
+    if opts.refresh {
+        return refresh_channel(ws, cap, channel, opts, job, rep);
+    }
     let mut sink = ws.sink()?;
     let (mut newest, mut oldest, mut done) = ws.index.channel_state(channel)?;
     let mut seen = 0u64;
     let mut pages = 0u32;
     let limit_hit = |pages: u32| opts.max_pages.is_some_and(|m| pages >= m);
-
-    if opts.refresh {
-        // Re-page everything we hold, newest first; anything known in that
-        // range that is not seen is recorded as absent.
-        let mut cursor = Cursor::Latest;
-        let mut present = std::collections::HashSet::new();
-        let mut lowest = None;
-        loop {
-            let page = cap.message_page(channel, cursor, &mut sink)?;
-            pages += 1;
-            seen += page.messages.len() as u64;
-            present.extend(page.messages.iter().map(|m| m.id));
-            after_page(cap, &page, opts, &mut sink, rep)?;
-            rep.progress("refresh", seen, None);
-            let Some(o) = page.oldest() else { break };
-            lowest = Some(o);
-            if page.messages.len() < 100 || limit_hit(pages) || opts.since.is_some_and(|s| o < s) {
-                break;
-            }
-            cursor = Cursor::Before(o);
-        }
-        if let Some(lo) = lowest
-            && !limit_hit(pages)
-        {
-            let known = ws
-                .index
-                .message_ids(Some(channel), &MessageFilter::default())?;
-            for id in known
-                .into_iter()
-                .filter(|id| *id >= lo && !present.contains(id))
-            {
-                let env = cap.authored(
-                    "observation.absent",
-                    format!("discord:message:{channel}:{id}"),
-                    "/channels/{channel_id}/messages",
-                    &serde_json::json!({"event_id": ulid::Ulid::generate().to_string(), "reason": "not returned by full channel re-page", "http_status": 200}),
-                )?;
-                ostrakon_discord::capture::Sink::emit(&mut sink, env)?;
-            }
-            sink.checkpoint()?;
-        }
-        return Ok(seen);
-    }
 
     // 1. Initial page.
     if newest.is_none() {
@@ -206,6 +247,24 @@ pub fn fetch_channels(
 ) -> anyhow::Result<FetchReport> {
     let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let mut out = FetchReport::default();
+    // A refresh re-reads everything, so it is a job: an interrupted one
+    // resumes at the channel and page where it stopped. (Incremental fetches
+    // resume by themselves from each channel's saved position.)
+    let mut job = if opts.refresh {
+        let mut ids: Vec<String> = channels.iter().map(ToString::to_string).collect();
+        ids.sort();
+        let params = serde_json::json!({
+            "channels": ids,
+            "reactions": opts.reactions,
+            "media": opts.fetch_media,
+            "threads": opts.threads,
+            "since": opts.since.map(|s| s.to_string()),
+            "max_pages": opts.max_pages,
+        });
+        Some(Job::open(ws, "fetch-refresh", &params, rep)?)
+    } else {
+        None
+    };
     let mut queue: Vec<Snowflake> = channels.to_vec();
     let mut visited = std::collections::HashSet::new();
     let mut members_tried = std::collections::HashSet::new();
@@ -214,6 +273,12 @@ pub fn fetch_channels(
         let id = queue[i];
         i += 1;
         if !visited.insert(id) {
+            continue;
+        }
+        let item = format!("c:{id}");
+        if job.as_ref().is_some_and(|j| j.is_done(&item)) {
+            // Finished before the interruption; its threads may not be.
+            queue.extend(ws.index.child_threads(id)?);
             continue;
         }
         let view: Option<ChannelView> = ws.index.channel_view(id)?;
@@ -244,7 +309,7 @@ pub fn fetch_channels(
                 .as_ref()
                 .is_none_or(|v| channel_type::has_messages(v.kind))
             {
-                n += fetch_channel(ws, &cap, id, opts, rep)?;
+                n += fetch_channel_in(ws, &cap, id, opts, job.as_mut(), rep)?;
             }
             if opts.threads
                 && view
@@ -269,7 +334,12 @@ pub fn fetch_channels(
             Ok(n)
         })();
         match res {
-            Ok(n) => out.messages += n,
+            Ok(n) => {
+                out.messages += n;
+                if let Some(j) = job.as_mut() {
+                    j.mark([item])?;
+                }
+            },
             Err(e) => {
                 let fatal = e
                     .downcast_ref::<ostrakon_discord::capture::CaptureError>()
@@ -289,6 +359,16 @@ pub fn fetch_channels(
         out.new_records +=
             u64::try_from(ws.index.max_record_id()?.saturating_sub(before)).unwrap_or(0);
     }
+    if let Some(j) = job {
+        if out.failed == 0 {
+            j.finish()?;
+        } else {
+            rep.log(format!(
+                "{} channels failed; run the same command again to retry only those",
+                out.failed
+            ));
+        }
+    }
     Ok(out)
 }
 
@@ -306,26 +386,70 @@ pub fn fetch_mine(
         .ok_or_else(|| anyhow::anyhow!("run `discover` first"))?;
     let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let mut sink = ws.sink()?;
-    let mut found = Vec::new();
-    cap.search_author(scope, me, &mut sink, &mut |page| {
-        found.extend_from_slice(page);
-        rep.progress("own messages found", found.len() as u64, None);
-        !opts.since.is_some_and(|s| page.iter().all(|m| m.id < s))
-    })?;
-    sink.checkpoint()?;
-    if opts.fetch_media {
-        for (i, m) in found.iter().enumerate() {
-            for w in cap.message_media(m, opts.media, &mut sink)? {
-                rep.log(format!("  warning: {w}"));
-            }
-            if i % 25 == 0 {
-                sink.checkpoint()?;
-                rep.progress("media", i as u64 + 1, Some(found.len() as u64));
+    let scope_s = match scope {
+        SearchScope::Guild(g) => format!("guild:{g}"),
+        SearchScope::Channel(c) => format!("channel:{c}"),
+    };
+    let mut job = Job::open(
+        ws,
+        "fetch-mine",
+        &serde_json::json!({"scope": scope_s, "since": opts.since.map(|s| s.to_string()), "media": opts.fetch_media}),
+        rep,
+    )?;
+    let mut st = job.state()?;
+    let mut found: u64 = st["found"].as_u64().unwrap_or(0);
+    // Search pages; the position is saved after each page is durable.
+    if !st["search_done"].as_bool().unwrap_or(false) {
+        let mut max_id = st["max_id"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(Snowflake);
+        loop {
+            let (page, next) = cap.search_author_page(scope, me, max_id, &mut sink)?;
+            sink.checkpoint()?;
+            found += page.len() as u64;
+            // Hits whose media is still to be fetched.
+            job.mark(
+                page.iter()
+                    .map(|m| format!("hit:{}:{}", m.channel_id, m.id)),
+            )?;
+            rep.progress("own messages found", found, None);
+            let stop = next.is_none() || opts.since.is_some_and(|s| page.iter().all(|m| m.id < s));
+            max_id = next;
+            st["max_id"] = serde_json::json!(max_id.map(|m| m.to_string()));
+            st["found"] = serde_json::json!(found);
+            st["search_done"] = serde_json::json!(stop);
+            job.save(&st)?;
+            if stop {
+                break;
             }
         }
-        sink.checkpoint()?;
     }
-    Ok(found.len() as u64)
+    if opts.fetch_media {
+        let hits: Vec<(Snowflake, Snowflake)> = job
+            .done_with_prefix("hit:")
+            .filter_map(|h| {
+                let (c, m) = h.split_once(':')?;
+                Some((Snowflake(c.parse().ok()?), Snowflake(m.parse().ok()?)))
+            })
+            .filter(|(_, m)| !job.is_done(&format!("media:{m}")))
+            .collect();
+        let total = hits.len() as u64;
+        for (i, (c, m)) in hits.into_iter().enumerate() {
+            let key = format!("discord:message:{c}:{m}");
+            if let Some(env) = ws.index.latest("discord.message", &key)? {
+                let view: MessageView = env.data_as()?;
+                for w in cap.message_media(&view, opts.media, &mut sink)? {
+                    rep.log(format!("  warning: {w}"));
+                }
+            }
+            sink.checkpoint()?;
+            job.mark([format!("media:{m}")])?;
+            rep.progress("media", i as u64 + 1, Some(total));
+        }
+    }
+    job.finish()?;
+    Ok(found)
 }
 
 /// Download media of `targets` that was never fetched (or failed before).
@@ -371,19 +495,34 @@ pub fn retry_media(
     rep: &dyn Reporter,
 ) -> anyhow::Result<(u64, u64)> {
     let cap = super::capturer(ws, client, ws.repo.blobs())?;
-    let ids = ws.index.messages_missing_media(channels)?;
+    let all = ws.index.messages_missing_media(channels)?;
+    let mut chans: Vec<String> = channels.iter().map(ToString::to_string).collect();
+    chans.sort();
+    let mut job = Job::open(
+        ws,
+        "retry-media",
+        &serde_json::json!({"channels": chans}),
+        rep,
+    )?;
+    let total = all.len() as u64;
+    let ids: Vec<Snowflake> = all
+        .into_iter()
+        .filter(|id| !job.is_done(&format!("m:{id}")))
+        .collect();
     rep.log(format!(
-        "{} messages have media that was never downloaded",
+        "{total} messages have media that was never downloaded ({} left to try)",
         ids.len()
     ));
     let mut failed = 0;
-    for (n, chunk) in ids.chunks(50).enumerate() {
-        failed += fetch_missing_media(ws, &cap, chunk, rep)?;
-        rep.progress(
-            "messages",
-            ((n + 1) * 50).min(ids.len()) as u64,
-            Some(ids.len() as u64),
-        );
+    let mut tried = total - ids.len() as u64;
+    for id in ids {
+        failed += fetch_missing_media(ws, &cap, &[id], rep)?;
+        job.mark([format!("m:{id}")])?;
+        tried += 1;
+        if tried.is_multiple_of(25) || tried == total {
+            rep.progress("messages", tried, Some(total));
+        }
     }
-    Ok((ids.len() as u64, failed))
+    job.finish()?;
+    Ok((total, failed))
 }

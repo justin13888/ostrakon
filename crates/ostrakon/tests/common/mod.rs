@@ -45,6 +45,8 @@ pub struct State {
     pub requests: Vec<(String, String)>,
     /// DM-search request bodies.
     pub search_bodies: Vec<Value>,
+    /// Every request: method, path and query.
+    pub urls: Vec<String>,
 }
 
 /// Reactions for a message: 👍 (2 normal), custom :party: (1 normal + 1
@@ -121,6 +123,29 @@ impl Respond for Fake {
         let ok = |v: Value| ResponseTemplate::new(200).set_body_json(v);
         st.requests
             .push((req.method.as_str().to_owned(), path.clone()));
+        let url = match req.url.query() {
+            Some(q) => format!("{} {path}?{q}", req.method.as_str()),
+            None => format!("{} {path}", req.method.as_str()),
+        };
+        st.urls.push(url);
+        if path == format!("/channels/{DM}/messages/search") {
+            // Own messages, newest first, two per page, at or below max_id.
+            let max: u64 = q
+                .get("max_id")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(u64::MAX);
+            let mine: Vec<Value> = st
+                .messages
+                .iter()
+                .rev()
+                .filter(|(id, m)| {
+                    **id <= max && m["author"]["id"].as_str() == Some(ME.to_string().as_str())
+                })
+                .take(2)
+                .map(|(_, m)| json!([m]))
+                .collect();
+            return ok(json!({"messages": mine, "total_results": 3, "threads": []}));
+        }
         if req.method.as_str() == "POST" && path == "/users/@me/messages/search/tabs" {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
             let first = body["tabs"]["messages"].get("cursor").is_none();

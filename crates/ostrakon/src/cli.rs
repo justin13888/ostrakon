@@ -107,6 +107,10 @@ pub enum Cmd {
         /// Stop the search after this many pages (25 messages each).
         #[arg(long)]
         max_search_pages: Option<u32>,
+        /// Start the DM-wide search over instead of continuing where an
+        /// interrupted one stopped.
+        #[arg(long)]
+        restart_search: bool,
     },
     /// List known channels.
     Channels,
@@ -214,6 +218,12 @@ pub enum Cmd {
         /// List every item, not just the first few per section.
         #[arg(long)]
         all: bool,
+    },
+    /// List interrupted jobs (they resume when the same command runs again).
+    Jobs {
+        /// Forget all saved progress, so the next run starts over.
+        #[arg(long)]
+        discard: bool,
     },
     /// Archive statistics.
     Stats,
@@ -360,8 +370,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Ok(ws) => ws,
         // Read-only commands still work while a fetch is writing.
         Err(e)
-            if matches!(cmd, Cmd::Tui | Cmd::Audit { .. } | Cmd::Stats | Cmd::Gaps)
-                && is_locked(&e) =>
+            if matches!(
+                cmd,
+                Cmd::Tui
+                    | Cmd::Audit { .. }
+                    | Cmd::Stats
+                    | Cmd::Gaps
+                    | Cmd::Jobs { discard: false }
+            ) && is_locked(&e) =>
         {
             eprintln!("note: another ostrakon process is writing; showing a read-only view");
             Workspace::open_read_only(&cli.archive)?
@@ -569,6 +585,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             };
             let r = with_client(&ws, &net, |c| engine::live::check_live(&ws, c, &ids, &rep))?;
             println!("{} live, {} gone ({} requests)", r.live, r.gone, r.requests);
+            if r.checked_before > 0 {
+                println!(
+                    "{} more were checked before the interruption",
+                    r.checked_before
+                );
+            }
         },
         Cmd::Delete {
             execute,
@@ -636,11 +658,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             no_lookup,
             no_search,
             max_search_pages,
+            restart_search,
         } => {
             let opts = engine::closed::ClosedDmOptions {
                 lookup: !no_lookup,
                 search: !no_search,
                 max_search_pages,
+                restart_search,
             };
             let r = with_client(&ws, &net, |c| {
                 engine::closed::find_closed_dms(&ws, c, &opts, &rep)
@@ -668,6 +692,23 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Cmd::Audit { all } => print_audit(&engine::audit::audit(&ws)?, all),
+        Cmd::Jobs { discard } => {
+            if discard {
+                let n = ws.index.jobs_discard_all()?;
+                println!("forgot the progress of {n} interrupted jobs");
+            } else {
+                let jobs = ws.index.unfinished_jobs()?;
+                if jobs.is_empty() {
+                    println!("no interrupted jobs");
+                }
+                for j in jobs {
+                    println!(
+                        "{}: started {}, {} steps done (run the same command again to resume)",
+                        j.job, j.started_at, j.items_done
+                    );
+                }
+            }
+        },
         Cmd::Gaps => {
             let gaps = ws.index.gaps()?;
             if gaps.is_empty() {
@@ -845,6 +886,17 @@ fn print_audit(a: &engine::audit::Audit, all: bool) {
         "{}strict-model gaps: {}",
         if a.model_gaps == 0 { "ok " } else { "!! " },
         a.model_gaps
+    );
+    section(
+        "interrupted jobs (rerun the same command to resume)",
+        &a.unfinished_jobs,
+        limit,
+        |j| {
+            format!(
+                "{}: started {}, {} steps done",
+                j.job, j.started_at, j.items_done
+            )
+        },
     );
     println!();
     if a.complete() {

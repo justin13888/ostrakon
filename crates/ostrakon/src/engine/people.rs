@@ -12,19 +12,25 @@ pub fn fetch_people(ws: &Workspace, client: &Client, rep: &dyn Reporter) -> anyh
     let people = ws.index.people()?;
     let me = ws.me()?;
     let mut sink = ws.sink()?;
-    match cap.notes(&mut sink) {
-        Ok(true) => rep.log("notes captured".into()),
-        Ok(false) => rep.log("notes unavailable".into()),
-        Err(e) if !e.is_fatal() => rep.log(format!("notes: {e}")),
-        Err(e) => return Err(e.into()),
+    let mut job = super::job::Job::open(ws, "people", &serde_json::Value::Null, rep)?;
+    if !job.is_done("notes") {
+        match cap.notes(&mut sink) {
+            Ok(true) => rep.log("notes captured".into()),
+            Ok(false) => rep.log("notes unavailable".into()),
+            Err(e) if !e.is_fatal() => rep.log(format!("notes: {e}")),
+            Err(e) => return Err(e.into()),
+        }
+        sink.checkpoint()?;
+        job.mark(["notes".to_string()])?;
     }
-    sink.checkpoint()?;
     let total = people.len() as u64;
     let mut n = 0;
+    let mut failed = 0u64;
     for (i, id) in people.into_iter().enumerate() {
-        if Some(id) == me {
+        if Some(id) == me || job.is_done(&format!("u:{id}")) {
             continue;
         }
+        let mut ok = true;
         match cap.user_profile(id, &mut sink) {
             Ok(None) => n += 1,
             Ok(Some(status)) => {
@@ -39,7 +45,10 @@ pub fn fetch_people(ws: &Workspace, client: &Client, rep: &dyn Reporter) -> anyh
                 )?;
                 ostrakon_discord::capture::Sink::emit(&mut sink, env)?;
             },
-            Err(e) if !e.is_fatal() => rep.log(format!("profile of {id}: {e}")),
+            Err(e) if !e.is_fatal() => {
+                ok = false;
+                rep.log(format!("profile of {id}: {e}"));
+            },
             Err(e) => return Err(e.into()),
         }
         // The profile's user object; without a profile, the user as last
@@ -70,7 +79,19 @@ pub fn fetch_people(ws: &Workspace, client: &Client, rep: &dyn Reporter) -> anyh
             }
         }
         sink.checkpoint()?;
+        if ok {
+            job.mark([format!("u:{id}")])?;
+        } else {
+            failed += 1;
+        }
         rep.progress("people", i as u64 + 1, Some(total));
+    }
+    if failed == 0 {
+        job.finish()?;
+    } else {
+        rep.log(format!(
+            "{failed} profiles failed; run `people` again to retry only those"
+        ));
     }
     Ok(n)
 }

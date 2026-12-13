@@ -77,3 +77,7 @@ CREATE TABLE IF NOT EXISTS marks (
 );
 CREATE TABLE IF NOT EXISTS liveness (message_id INTEGER PRIMARY KEY, live INTEGER NOT NULL, checked_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS budget (day TEXT PRIMARY KEY, requests INTEGER NOT NULL);
+-- Progress of interruptible jobs (fetch --refresh, people, closed-DM search, ...):
+-- a job resumes from here instead of redoing finished work.
+CREATE TABLE IF NOT EXISTS jobs (job TEXT PRIMARY KEY, started_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS job_items (job TEXT NOT NULL, item TEXT NOT NULL, PRIMARY KEY (job, item)) WITHOUT ROWID;

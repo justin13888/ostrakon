@@ -908,6 +908,29 @@ impl<'a> Capturer<'a> {
         sink: &mut dyn Sink,
         on_page: &mut dyn FnMut(&[MessageView]) -> bool,
     ) -> Result<u64> {
+        let mut max_id: Option<Snowflake> = None;
+        let mut total = 0u64;
+        loop {
+            let (page, next) = self.search_author_page(scope, author, max_id, sink)?;
+            total += page.len() as u64;
+            if next.is_none() || !on_page(&page) {
+                break;
+            }
+            max_id = next;
+        }
+        Ok(total)
+    }
+
+    /// One page of [`Self::search_author`]: hits at or below `max_id`
+    /// (newest first). Returns the hits and the `max_id` of the next page
+    /// (`None` at the end).
+    pub fn search_author_page(
+        &self,
+        scope: SearchScope,
+        author: Snowflake,
+        max_id: Option<Snowflake>,
+        sink: &mut dyn Sink,
+    ) -> Result<(Vec<MessageView>, Option<Snowflake>)> {
         let (base, route) = match scope {
             SearchScope::Guild(g) => (
                 format!("/guilds/{g}/messages/search"),
@@ -918,57 +941,50 @@ impl<'a> Capturer<'a> {
                 "/channels/{channel_id}/messages/search",
             ),
         };
-        let mut max_id: Option<Snowflake> = None;
-        let mut total = 0u64;
-        loop {
-            let mut path = format!(
-                "{base}?author_id={author}&sort_by=timestamp&sort_order=desc&include_nsfw=true"
-            );
-            if let Some(m) = max_id {
-                path.push_str(&format!("&max_id={m}"));
-            }
-            let (resp, whole, req): (SearchResponse, _, _) =
-                self.get_json(&path, route, Class::Search)?;
-            self.emit_response(&req, whole, sink)?;
-            let mut page = Vec::new();
-            for group in resp.messages {
-                for raw in group {
-                    let m: MessageView = view(&raw, route)?;
-                    if m.author.id != author {
-                        continue;
-                    }
-                    sink.emit(self.envelope_as(
-                        "discord.message",
-                        format!("discord:message:{}:{}", m.channel_id, m.id),
-                        &req,
-                        Representation::SearchHit,
-                        None,
-                        raw,
-                    )?)?;
-                    page.push(m);
+        let mut path = format!(
+            "{base}?author_id={author}&sort_by=timestamp&sort_order=desc&include_nsfw=true"
+        );
+        if let Some(m) = max_id {
+            path.push_str(&format!("&max_id={m}"));
+        }
+        let (resp, whole, req): (SearchResponse, _, _) =
+            self.get_json(&path, route, Class::Search)?;
+        self.emit_response(&req, whole, sink)?;
+        let mut page = Vec::new();
+        for group in resp.messages {
+            for raw in group {
+                let m: MessageView = view(&raw, route)?;
+                if m.author.id != author {
+                    continue;
                 }
-            }
-            for raw in resp.threads {
-                let t: ChannelView = view(&raw, route)?;
                 sink.emit(self.envelope_as(
-                    "discord.channel",
-                    format!("discord:channel:{}", t.id),
+                    "discord.message",
+                    format!("discord:message:{}:{}", m.channel_id, m.id),
                     &req,
                     Representation::SearchHit,
                     None,
                     raw,
                 )?)?;
+                page.push(m);
             }
-            total += page.len() as u64;
-            let Some(oldest) = page.iter().map(|m| m.id).min() else {
-                break;
-            };
-            if !on_page(&page) {
-                break;
-            }
-            max_id = Some(Snowflake(oldest.0.saturating_sub(1)));
         }
-        Ok(total)
+        for raw in resp.threads {
+            let t: ChannelView = view(&raw, route)?;
+            sink.emit(self.envelope_as(
+                "discord.channel",
+                format!("discord:channel:{}", t.id),
+                &req,
+                Representation::SearchHit,
+                None,
+                raw,
+            )?)?;
+        }
+        let next = page
+            .iter()
+            .map(|m| m.id)
+            .min()
+            .map(|o| Snowflake(o.0.saturating_sub(1)));
+        Ok((page, next))
     }
 
     /// Every user who reacted with an emoji on a message (normal and burst).

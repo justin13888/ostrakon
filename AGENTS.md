@@ -13,6 +13,12 @@
 - **Strict models** (`ostrakon-discord/src/model/strict.rs`) grow from observed gaps.
   - Add fields and variants explicitly. Never add `#[serde(other)]` or remove `deny_unknown_fields`.
   - Operational code uses `model::view` only.
+- **Every long operation must resume after an interruption** (Ctrl-C, network loss,
+  crash, budget) without redoing finished work.
+  - Save progress with `engine::job::Job` (or a saved per-channel position), and only
+    after `sink.checkpoint()` has made the records it covers durable.
+  - Add a test to `tests/resume.rs` that interrupts the operation (`max_requests`) and
+    shows the rerun repeats no finished request.
 - **Deletion must keep the invariants in ADR 0006.**
   - Add tests in `tests/e2e.rs` for any change there.
 - **Lints:**

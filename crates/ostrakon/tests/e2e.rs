@@ -669,6 +669,7 @@ fn closed_dms_are_found_read_only() -> R {
         lookup: true,
         search: true,
         max_search_pages: None,
+        restart_search: false,
     };
     let r = engine::closed::find_closed_dms(&ws, &client, &opts, &q)?;
     assert_eq!(r.found_by_lookup, vec![Snowflake(CLOSED_DM)]);

@@ -20,6 +20,8 @@ pub struct ClosedDmOptions {
     pub search: bool,
     /// Stop the search after this many pages (25 hits each).
     pub max_search_pages: Option<u32>,
+    /// Start the search over instead of continuing an interrupted one.
+    pub restart_search: bool,
 }
 
 /// What was found.
@@ -39,8 +41,52 @@ pub struct ClosedDmReport {
     pub found_by_search: Vec<Snowflake>,
 }
 
+fn ids(v: &serde_json::Value) -> Vec<Snowflake> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str()?.parse::<u64>().ok().map(Snowflake))
+        .collect()
+}
+
+fn id_strings(v: &[Snowflake]) -> serde_json::Value {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+/// The position of a DM search interrupted before this tool saved job
+/// progress: the cursor of the newest search response in the archive,
+/// unless a completed search came after it.
+fn adopt_interrupted_search(
+    ws: &Workspace,
+) -> anyhow::Result<Option<(serde_json::Value, Option<u64>, String)>> {
+    let row = ws.index.newest_record_with_prefix(
+        "discord.response",
+        "discord:response:/users/@me/messages/search/tabs",
+    )?;
+    let Some((at, line)) = row else {
+        return Ok(None);
+    };
+    if let Some(done) = ws.index.meta("closed_dms_searched_at")? {
+        let done: jiff::Timestamp = done.parse()?;
+        let at: jiff::Timestamp = at.parse()?;
+        if done >= at {
+            return Ok(None);
+        }
+    }
+    let env = ostrakon_format::envelope::Envelope::from_line(&line)?;
+    let data: serde_json::Value = serde_json::from_str(env.data.get())?;
+    let t = &data["tabs"]["messages"];
+    let cursor = t["cursor"].clone();
+    if cursor.is_null() || cursor.as_object().is_some_and(|o| o.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some((cursor, t["total_results"].as_u64(), at)))
+}
+
 /// Find closed DMs. Everything read is staged with provenance; nothing is
-/// opened, created or changed on Discord.
+/// opened, created or changed on Discord. Resumable: finished lookups and
+/// the search position are saved after every request, and an interrupted
+/// run continues where it stopped.
 pub fn find_closed_dms(
     ws: &Workspace,
     client: &Client,
@@ -52,9 +98,45 @@ pub fn find_closed_dms(
         .ok_or_else(|| anyhow::anyhow!("run `discover` first"))?;
     let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let mut sink = ws.sink()?;
-    let mut out = ClosedDmReport::default();
+    let mut job = super::job::Job::open(ws, "find-closed-dms", &serde_json::Value::Null, rep)?;
+    let mut st = job.state()?;
+    if opts.restart_search {
+        for k in [
+            "cursor",
+            "pages",
+            "total",
+            "search_finished",
+            "found_by_search",
+            "unreadable",
+        ] {
+            st[k] = serde_json::Value::Null;
+        }
+        job.save(&st)?;
+    } else if !job.resumed
+        && let Some((cursor, total, at)) = adopt_interrupted_search(ws)?
+    {
+        rep.log(format!(
+            "continuing an interrupted DM search from its last page ({at}); --restart-search starts over"
+        ));
+        st["cursor"] = cursor;
+        st["total"] = serde_json::json!(total);
+        st["pages"] = serde_json::json!(0);
+        job.save(&st)?;
+    }
+    let mut out = ClosedDmReport {
+        found_by_lookup: ids(&st["found_by_lookup"]),
+        found_by_search: ids(&st["found_by_search"]),
+        search_pages: st["pages"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+            .unwrap_or(0),
+        search_total: st["total"].as_u64(),
+        search_finished: st["search_finished"].as_bool().unwrap_or(false),
+        ..Default::default()
+    };
     let known: BTreeSet<Snowflake> = ws.index.channels()?.iter().map(|c| c.id).collect();
-    if opts.lookup {
+    let mut lookups_finished = st["lookups_finished"].as_bool().unwrap_or(false);
+    if opts.lookup && !lookups_finished {
         let partners = ws.index.dm_partners()?;
         let candidates: Vec<Snowflake> = ws
             .index
@@ -63,29 +145,63 @@ pub fn find_closed_dms(
             .filter(|u| *u != me && !partners.contains(u))
             .collect();
         let total = candidates.len() as u64;
+        let mut failed = 0u64;
         for (i, u) in candidates.into_iter().enumerate() {
+            let item = format!("u:{u}");
+            if job.is_done(&item) {
+                continue;
+            }
             match cap.dm_with(u, &mut sink) {
-                Ok(Some(c)) if !known.contains(&c.id) => {
-                    rep.log(format!("closed DM with {u}: channel {}", c.id));
-                    out.found_by_lookup.push(c.id);
+                Ok(found) => {
+                    if let Some(c) = found
+                        && !known.contains(&c.id)
+                        && !out.found_by_lookup.contains(&c.id)
+                    {
+                        rep.log(format!("closed DM with {u}: channel {}", c.id));
+                        out.found_by_lookup.push(c.id);
+                    }
+                    sink.checkpoint()?;
+                    st["found_by_lookup"] = id_strings(&out.found_by_lookup);
+                    job.save(&st)?;
+                    job.mark([item])?;
                 },
-                Ok(_) => {},
-                Err(e) if !e.is_fatal() => rep.log(format!("DM lookup for {u}: {e}")),
+                Err(e) if !e.is_fatal() => {
+                    failed += 1;
+                    rep.log(format!("DM lookup for {u}: {e}"));
+                },
                 Err(e) => return Err(e.into()),
             }
             out.looked_up += 1;
-            sink.checkpoint()?;
             rep.progress("DM lookups", i as u64 + 1, Some(total));
         }
+        if failed == 0 {
+            lookups_finished = true;
+            st["lookups_finished"] = serde_json::json!(true);
+            job.save(&st)?;
+        } else {
+            rep.log(format!(
+                "{failed} lookups failed; run again to retry only those"
+            ));
+        }
     }
-    if opts.search {
-        let mut cursor = None;
-        let mut seen: BTreeSet<Snowflake> = BTreeSet::new();
+    // Conversations that failed during this run are not retried right away.
+    let mut failed_now: BTreeSet<Snowflake> = BTreeSet::new();
+    if opts.search && !out.search_finished {
+        let mut cursor = Some(st["cursor"].clone()).filter(|c| !c.is_null());
+        let mut seen: BTreeSet<Snowflake> = out.found_by_search.iter().copied().collect();
+        let mut pages_now = 0u32;
+        if out.search_pages > 0 {
+            rep.log(format!(
+                "continuing the DM search after page {}",
+                out.search_pages
+            ));
+        }
         loop {
-            if opts.max_search_pages.is_some_and(|m| out.search_pages >= m) {
+            if opts.max_search_pages.is_some_and(|m| pages_now >= m) {
                 break;
             }
             let (channels, next, total) = cap.search_dms_page(me, cursor.as_ref(), &mut sink)?;
+            pages_now += 1;
             out.search_pages += 1;
             out.search_total = total.or(out.search_total);
             for c in channels {
@@ -97,27 +213,83 @@ pub fn find_closed_dms(
                             rep.log(format!("closed conversation found by search: {c}"));
                             out.found_by_search.push(c);
                         },
-                        Err(e) if !e.is_fatal() => rep.log(format!("channel {c}: {e}")),
+                        Err(e) if !e.is_fatal() => {
+                            // Not recorded as found: a resumed run would not
+                            // see this page again, so keep it findable.
+                            seen.remove(&c);
+                            failed_now.insert(c);
+                            rep.log(format!("channel {c}: {e}"));
+                            st["unreadable"] = {
+                                let mut u = ids(&st["unreadable"]);
+                                if !u.contains(&c) {
+                                    u.push(c);
+                                }
+                                id_strings(&u)
+                            };
+                        },
                         Err(e) => return Err(e.into()),
                     }
                 }
             }
             sink.checkpoint()?;
-            rep.progress("DM search pages", u64::from(out.search_pages), None);
             match next {
                 Some(n) => cursor = Some(n),
-                None => {
-                    out.search_finished = true;
-                    break;
-                },
+                None => out.search_finished = true,
+            }
+            st["cursor"] = cursor.clone().unwrap_or(serde_json::Value::Null);
+            st["pages"] = serde_json::json!(out.search_pages);
+            st["total"] = serde_json::json!(out.search_total);
+            st["search_finished"] = serde_json::json!(out.search_finished);
+            st["found_by_search"] = id_strings(&out.found_by_search);
+            job.save(&st)?;
+            rep.progress("DM search pages", u64::from(out.search_pages), None);
+            if out.search_finished {
+                break;
             }
         }
     }
-    if opts.lookup && opts.search && out.search_finished {
+    let mut unreadable = Vec::new();
+    for c in ids(&st["unreadable"]) {
+        if out.found_by_search.contains(&c) {
+            continue;
+        }
+        if failed_now.contains(&c) {
+            unreadable.push(c);
+            continue;
+        }
+        match cap.channel(c, &mut sink) {
+            Ok(_) => {
+                rep.log(format!("closed conversation found by search: {c}"));
+                out.found_by_search.push(c);
+            },
+            Err(e) if !e.is_fatal() => {
+                rep.log(format!("channel {c}: {e}"));
+                unreadable.push(c);
+            },
+            Err(e) => return Err(e.into()),
+        }
+    }
+    sink.checkpoint()?;
+    st["unreadable"] = id_strings(&unreadable);
+    st["found_by_search"] = id_strings(&out.found_by_search);
+    job.save(&st)?;
+    if !unreadable.is_empty() {
+        rep.log(format!(
+            "{} conversations found by search could not be read yet: {}",
+            unreadable.len(),
+            unreadable
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if lookups_finished && out.search_finished && unreadable.is_empty() {
         ws.index.set_meta(
             "closed_dms_searched_at",
             &jiff::Timestamp::now().to_string(),
         )?;
+        job.finish()?;
     }
     Ok(out)
 }

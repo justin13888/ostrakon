@@ -7,11 +7,13 @@
 //! working state and survive a rebuild.
 
 mod ingest;
+mod jobs;
 mod query;
 
 use std::path::Path;
 
 pub use ingest::Ingested;
+pub use jobs::*;
 pub use query::*;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;

@@ -19,7 +19,7 @@ use super::commit::commit_scoped;
 use super::fetch::FetchOptions;
 use super::fetch::fetch_channel;
 use super::fetch::fetch_missing_media;
-use super::live::check_live;
+use super::live::check_live_now;
 
 /// Why a message is (not) eligible.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,7 +282,7 @@ pub fn execute(
 
         // 1. Catch up and re-read.
         fetch_channel(ws, &cap, channel, &catch_up, rep)?;
-        check_live(ws, client, &targets, rep)?;
+        check_live_now(ws, client, &targets, rep)?;
         fetch_missing_media(ws, &cap, &targets, rep)?;
 
         // 2. Archive everything deleting could lose, then seal.

@@ -8,6 +8,7 @@ pub mod discover;
 pub mod errata;
 pub mod export;
 pub mod fetch;
+pub mod job;
 pub mod live;
 pub mod live_test;
 pub mod maintenance;

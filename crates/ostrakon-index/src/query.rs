@@ -1098,6 +1098,52 @@ impl Index {
         Ok(out)
     }
 
+    /// The newest record of `ty` whose key starts with `key_prefix`:
+    /// `(observed_at, envelope line)`.
+    pub fn newest_record_with_prefix(
+        &self,
+        ty: &str,
+        key_prefix: &str,
+    ) -> Result<Option<(String, String)>> {
+        let pattern = format!(
+            "{}%",
+            key_prefix
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT observed_at, line FROM records WHERE type = ?1 AND key LIKE ?2 ESCAPE '\\'
+                 ORDER BY observed_at DESC, id DESC LIMIT 1",
+                params![ty, pattern],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Ids of messages in `channel` with `lo <= id < hi` (`hi` open when `None`).
+    pub fn message_ids_between(
+        &self,
+        channel: Snowflake,
+        lo: Snowflake,
+        hi: Option<Snowflake>,
+    ) -> Result<Vec<Snowflake>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM messages WHERE channel_id = ?1 AND id >= ?2 AND id < ?3 ORDER BY id",
+        )?;
+        let hi = hi.map_or(i64::MAX, |h| sid(h.0));
+        let rows = stmt.query_map(params![sid(channel.0), sid(lo.0), hi], |r| {
+            r.get::<_, i64>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(uid(r?));
+        }
+        Ok(out)
+    }
+
     /// Known message ids in `channel` between `lo` and `hi` inclusive.
     pub fn message_ids_in_range(
         &self,
