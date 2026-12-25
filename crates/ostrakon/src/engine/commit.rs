@@ -109,6 +109,9 @@ pub fn commit_scoped(
             },
             "discord.reaction_users" => message_id_of(&r.key, "discord:reaction_users:")
                 .is_some_and(|m| selected.contains(&m)),
+            "discord.poll_voters" => {
+                message_id_of(&r.key, "discord:poll_voters:").is_some_and(|m| selected.contains(&m))
+            },
             "blob.fetched" => {
                 let b: BlobFetched = Envelope::from_line(&r.line)?.data_as()?;
                 !b.role.is_message_scoped() || selected_blob_keys.contains(&b.url_key)

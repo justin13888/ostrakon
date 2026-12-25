@@ -20,7 +20,7 @@ use rusqlite::OptionalExtension;
 use rusqlite::params;
 
 /// Index schema version (bump to force a rebuild).
-pub const SCHEMA_VERSION: &str = "5";
+pub const SCHEMA_VERSION: &str = "6";
 
 /// Derived tables, dropped when the schema version changes.
 const DERIVED_TABLES: [&str; 15] = [
@@ -168,6 +168,7 @@ impl Index {
             "DELETE FROM records; DELETE FROM users; DELETE FROM guilds; DELETE FROM channels; DELETE FROM messages;
              INSERT INTO messages_fts (messages_fts) VALUES ('delete-all');
              DELETE FROM message_blobs; DELETE FROM blobs; DELETE FROM members; DELETE FROM relationships;
+             DELETE FROM profiles; DELETE FROM notes;
              DELETE FROM absences; DELETE FROM gaps; DELETE FROM deletions;",
         )?;
         Ok(())

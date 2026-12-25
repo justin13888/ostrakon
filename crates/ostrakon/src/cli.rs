@@ -251,7 +251,7 @@ pub enum Cmd {
     },
     /// Discover closed DMs from an extracted Discord data package.
     ImportPackage {
-        /// Extracted package directory (contains `messages/index.json`).
+        /// Extracted package directory (contains `Messages/index.json`).
         dir: PathBuf,
     },
     /// Interactive terminal UI.
@@ -765,7 +765,17 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let n = with_client(&ws, &net, |c| {
                 engine::maintenance::import_package(&ws, c, &dir, &rep)
             })?;
-            println!("{n} previously unknown channels discovered");
+            println!(
+                "{} DMs and group DMs in the package: {} previously unknown ones captured, {} refused by Discord (recorded), {} failed; {} server channels skipped (out of scope)",
+                n.conversations,
+                n.discovered,
+                n.refused.len(),
+                n.failed,
+                n.server_channels
+            );
+            if n.failed > 0 {
+                anyhow::bail!("{} lookups failed; run again to retry them", n.failed);
+            }
         },
         Cmd::Tui => crate::tui::run(ws, net)?,
     }
@@ -822,12 +832,12 @@ fn print_audit(a: &engine::audit::Audit, all: bool) {
         "    media gone at the source (refusal recorded, cannot be captured): {}",
         a.media_unavailable.len()
     );
-    for (m, k, r) in a.media_unavailable.iter().take(limit) {
-        println!("      message {m} {r}: {k}");
+    for (m, k, r, why) in a.media_unavailable.iter().take(limit) {
+        println!("      message {m} {r} ({why}): {k}");
     }
     println!("Messages with reactions: {}", a.messages_with_reactions);
     section(
-        "reactor lists not captured",
+        "reactor and poll voter lists not captured",
         &a.reactors_missing,
         limit,
         |(m, p)| format!("message {m}: {p}"),
@@ -851,11 +861,18 @@ fn print_audit(a: &engine::audit::Audit, all: bool) {
         a.profiles_unavailable.len()
     );
     section(
-        "current profile pictures not archived",
-        &a.avatars_missing,
+        "current profile pictures, banners and group icons not archived",
+        &a.pictures_missing,
         limit,
-        |id| id.to_string(),
+        |(id, what)| format!("{what} of {id}"),
     );
+    println!(
+        "    pictures gone at the source (recorded, cannot be captured): {}",
+        a.pictures_unavailable.len()
+    );
+    for (id, what, why) in a.pictures_unavailable.iter().take(limit) {
+        println!("      {what} of {id} ({why})");
+    }
     println!(
         "{}private notes captured: {}",
         if a.notes_captured { "ok " } else { "!! " },
@@ -876,6 +893,38 @@ fn print_audit(a: &engine::audit::Audit, all: bool) {
             Some(t) => format!("lookups and DM-wide search completed {t}"),
             None => "not yet (`find-closed-dms`)".into(),
         }
+    );
+    section(
+        "people never checked for a closed DM (`find-closed-dms`)",
+        &a.dm_lookups_missing,
+        limit,
+        |id| id.to_string(),
+    );
+    println!(
+        "    people for whom Discord refused the DM lookup (recorded): {}",
+        a.dm_lookups_refused.len()
+    );
+    for (id, status) in a.dm_lookups_refused.iter().take(limit) {
+        println!("      {id} (HTTP {status})");
+    }
+    section(
+        "your messages found by the DM search but not captured",
+        &a.search_hits_missing,
+        limit,
+        |(c, m)| format!("message {m} in channel {c}"),
+    );
+    println!(
+        "    data package conversations Discord refused (recorded, cannot be captured): {}",
+        a.package_refused.len()
+    );
+    for (id, status) in a.package_refused.iter().take(limit) {
+        println!("      channel {id} (HTTP {status})");
+    }
+    section(
+        "bundles this build cannot read",
+        &a.bundles_unreadable,
+        limit,
+        Clone::clone,
     );
     println!(
         "{}closed DMs: {}",

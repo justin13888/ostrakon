@@ -47,6 +47,10 @@ pub struct State {
     pub search_bodies: Vec<Value>,
     /// Every request: method, path and query.
     pub urls: Vec<String>,
+    /// Canned answers by path (status, body), checked first.
+    pub canned: BTreeMap<String, (u16, Value)>,
+    /// Never return more messages than this in a page, whatever was asked.
+    pub page_cap: Option<usize>,
 }
 
 /// Reactions for a message: 👍 (2 normal), custom :party: (1 normal + 1
@@ -128,6 +132,9 @@ impl Respond for Fake {
             None => format!("{} {path}", req.method.as_str()),
         };
         st.urls.push(url);
+        if let Some((status, body)) = st.canned.get(&path) {
+            return ResponseTemplate::new(*status).set_body_json(body.clone());
+        }
         if path == format!("/channels/{DM}/messages/search") {
             // Own messages, newest first, two per page, at or below max_id.
             let max: u64 = q
@@ -160,6 +167,10 @@ impl Respond for Fake {
                     "messages": [[{"id": "80", "channel_id": DM.to_string(), "type": 0, "content": "x"}]],
                     "channels": [], "cursor": null, "total_results": 2, "time_spent_ms": 1}}})
             });
+        }
+        if path == "/attachments/refresh-urls" {
+            // Nothing can be re-signed: the files really are gone.
+            return ok(json!({"refreshed_urls": []}));
         }
         if let Some(u) = path.strip_prefix("/users/@me/dms/") {
             return if u == OLD.to_string() {
@@ -237,6 +248,7 @@ impl Respond for Fake {
             },
             p if p == format!("/channels/{DM}/messages") => {
                 let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(50);
+                let limit = limit.min(st.page_cap.unwrap_or(100));
                 let mut list: Vec<(u64, Value)> =
                     st.messages.iter().map(|(k, v)| (*k, v.clone())).collect();
                 let page: Vec<Value> =

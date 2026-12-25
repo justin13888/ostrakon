@@ -13,19 +13,32 @@ pub fn fetch_people(ws: &Workspace, client: &Client, rep: &dyn Reporter) -> anyh
     let me = ws.me()?;
     let mut sink = ws.sink()?;
     let mut job = super::job::Job::open(ws, "people", &serde_json::Value::Null, rep)?;
+    let mut failed = 0u64;
     if !job.is_done("notes") {
-        match cap.notes(&mut sink) {
-            Ok(true) => rep.log("notes captured".into()),
-            Ok(false) => rep.log("notes unavailable".into()),
-            Err(e) if !e.is_fatal() => rep.log(format!("notes: {e}")),
+        let asked = match cap.notes(&mut sink) {
+            Ok(true) => {
+                rep.log("notes captured".into());
+                true
+            },
+            Ok(false) => {
+                rep.log("notes unavailable".into());
+                true
+            },
+            Err(e) if !e.is_fatal() => {
+                rep.log(format!("notes: {e}"));
+                false
+            },
             Err(e) => return Err(e.into()),
-        }
+        };
         sink.checkpoint()?;
-        job.mark(["notes".to_string()])?;
+        if asked {
+            job.mark(["notes".to_string()])?;
+        } else {
+            failed += 1;
+        }
     }
     let total = people.len() as u64;
     let mut n = 0;
-    let mut failed = 0u64;
     for (i, id) in people.into_iter().enumerate() {
         if Some(id) == me || job.is_done(&format!("u:{id}")) {
             continue;
@@ -90,7 +103,7 @@ pub fn fetch_people(ws: &Workspace, client: &Client, rep: &dyn Reporter) -> anyh
         job.finish()?;
     } else {
         rep.log(format!(
-            "{failed} profiles failed; run `people` again to retry only those"
+            "{failed} requests failed; run `people` again to retry only those"
         ));
     }
     Ok(n)

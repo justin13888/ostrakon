@@ -24,6 +24,8 @@ A message may be deleted only if **all** of these hold immediately before its
    reactor lists that were never read are lost. The deletion cycle does not
    fetch them; `fetch --refresh --reactions` does, and the plan blocks the
    message until they are sealed. (Revised 2026-12-12: capture everything.)
+   The same holds for who voted in a poll: each answer with votes needs its
+   `discord.poll_voters` record. (Revised 2026-12-25.)
 5. Discord allows it (`Deletability`): the type is deletable per Discord's
    message-type table, and the account authored it. Others' messages in DMs
    and group DMs are never deletable; group-DM owners cannot delete them

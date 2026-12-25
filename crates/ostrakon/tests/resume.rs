@@ -149,8 +149,9 @@ fn refresh_resumes_and_detects_deletions() -> R {
     let first = &all[before..mid];
     let second = &all[mid..];
     assert_eq!(first.len(), 2);
-    // Only the last page is read again; the first two are not.
-    assert_eq!(second.len(), 1, "{second:?}");
+    // Only the last page (and the empty one that ends the list) is read; the
+    // first two are not read again.
+    assert_eq!(second.len(), 2, "{second:?}");
     assert!(second[0].contains("before=149"), "{second:?}");
     assert_eq!(absent(&ws, &format!("discord:message:{DM}:120"))?, 1);
     assert_eq!(absent(&ws, &format!("discord:message:{DM}:300"))?, 1);

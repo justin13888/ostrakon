@@ -1,7 +1,10 @@
 //! Read-side queries for the CLI and TUI.
 
 use ostrakon_discord::Snowflake;
+use ostrakon_discord::capture::DOWNLOAD_FAILED;
+use ostrakon_discord::capture::DOWNLOAD_REFUSED;
 use ostrakon_discord::model::view::ChannelView;
+use ostrakon_discord::model::view::MessageView;
 use ostrakon_discord::model::view::channel_type;
 use ostrakon_format::envelope::Envelope;
 use rusqlite::OptionalExtension;
@@ -11,6 +14,10 @@ use rusqlite::types::Value as SqlValue;
 use crate::Index;
 use crate::Result;
 use crate::sid;
+
+/// How far apart (in seconds) two failed downloads must be before a file is
+/// believed to be gone at the source rather than hit by an outage.
+pub const SOURCE_FAILURE_SPREAD_SECS: i64 = 3600;
 
 fn uid(v: i64) -> Snowflake {
     Snowflake(u64::try_from(v).unwrap_or(0))
@@ -389,7 +396,8 @@ impl Index {
 
     /// Every user id the archive mentions: users seen anywhere (authors,
     /// recipients, friends, profiles), mutual friends listed in profiles,
-    /// and everyone in a reactor list.
+    /// everyone in a reactor or poll voter list, and everyone mentioned in a
+    /// message (which includes people added to or removed from a group DM).
     pub fn known_user_ids(&self) -> Result<Vec<Snowflake>> {
         let mut out = std::collections::BTreeSet::new();
         let mut stmt = self.conn.prepare("SELECT id FROM users")?;
@@ -397,12 +405,14 @@ impl Index {
             out.insert(uid(r?));
         }
         let mut stmt = self.conn.prepare(
-            "SELECT line FROM records WHERE type IN ('discord.user_profile', 'discord.reaction_users')",
+            "SELECT line FROM records WHERE type IN ('discord.user_profile', 'discord.reaction_users', 'discord.poll_voters')
+             UNION ALL SELECT r.line FROM messages m JOIN records r ON r.id = m.record_id JOIN channels c ON c.id = m.channel_id
+             WHERE c.kind IN (1, 3) AND instr(r.line, '\"mentions\":[{') > 0",
         )?;
         for line in stmt.query_map([], |r| r.get::<_, String>(0))? {
             let env = Envelope::from_line(&line?)?;
             let v: serde_json::Value = serde_json::from_str(env.data.get())?;
-            for list in ["mutual_friends", "users"] {
+            for list in ["mutual_friends", "users", "mentions"] {
                 for u in v[list].as_array().into_iter().flatten() {
                     if let Some(id) = u["id"].as_str().and_then(|s| s.parse::<u64>().ok()) {
                         out.insert(Snowflake(id));
@@ -498,6 +508,161 @@ impl Index {
             }
         }
         Ok(out)
+    }
+
+    /// Polls in DMs and group DMs: (channel, message).
+    pub fn messages_with_polls(&self) -> Result<Vec<(Snowflake, Snowflake)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.channel_id, m.id FROM messages m JOIN records r ON r.id = m.record_id
+             JOIN channels c ON c.id = m.channel_id
+             WHERE c.kind IN (1, 3) AND instr(r.line, '\"poll\":{') > 0 ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((uid(r.get(0)?), uid(r.get(1)?))))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Poll voter lists the latest revision of a message calls for but that
+    /// are not captured completely and sealed: one line per problem.
+    pub fn poll_gaps(&self, channel: Snowflake, id: Snowflake) -> Result<Vec<String>> {
+        let Some((latest, _)) = self.message_revisions(channel, id)?.pop() else {
+            return Ok(vec![]);
+        };
+        let Some(poll) = latest.data_as::<MessageView>()?.poll else {
+            return Ok(vec![]);
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT line, sealed FROM records WHERE type = 'discord.poll_voters' AND key = ?1
+             ORDER BY observed_at DESC, id DESC LIMIT 1",
+        )?;
+        let mut out = Vec::new();
+        for (answer, expected) in poll.counts() {
+            if expected == Some(0) {
+                continue;
+            }
+            let label = format!("poll answer {answer}");
+            let key = format!("discord:poll_voters:{channel}:{id}:{answer}");
+            let row: Option<(String, bool)> = stmt
+                .query_row([&key], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+                .optional()?;
+            let Some((line, sealed)) = row else {
+                out.push(format!("{label}: voters not captured"));
+                continue;
+            };
+            let d: serde_json::Value =
+                serde_json::from_str(Envelope::from_line(&line)?.data.get())?;
+            let n = d["users"].as_array().map_or(0, Vec::len) as u64;
+            if d["complete"].as_bool() != Some(true) {
+                out.push(format!("{label}: voter list incomplete ({n} read)"));
+            } else if let Some(x) = expected.filter(|x| *x != n) {
+                out.push(format!("{label}: {n} voters captured, message shows {x}"));
+            } else if !sealed {
+                out.push(format!("{label}: voters captured but not archived"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Why media `url_key` cannot be downloaded, if the archive proves it:
+    /// the server refused it (4xx), or it failed on every retry (5xx) in two
+    /// attempts at least [`SOURCE_FAILURE_SPREAD_SECS`] apart. A single run of
+    /// server errors is not proof: it may be an outage.
+    pub fn blob_unavailable(&self, url_key: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT line FROM records WHERE type = 'observation.absent' AND key = ?1 ORDER BY observed_at, id",
+        )?;
+        let mut failed: Vec<(jiff::Timestamp, u64)> = Vec::new();
+        let mut refused = None;
+        for l in stmt.query_map([format!("blob:{url_key}")], |r| r.get::<_, String>(0))? {
+            let env = Envelope::from_line(&l?)?;
+            let d: serde_json::Value = serde_json::from_str(env.data.get())?;
+            let status = d["http_status"].as_u64().unwrap_or(0);
+            match d["reason"].as_str() {
+                // Older builds also recorded these as refusals; they are not.
+                Some(DOWNLOAD_REFUSED) if !matches!(status, 408 | 425 | 429) => {
+                    refused = Some(status);
+                },
+                Some(DOWNLOAD_FAILED) => failed.push((env.observed_at, status)),
+                _ => {},
+            }
+        }
+        if let Some(s) = refused {
+            return Ok(Some(format!("HTTP {s}")));
+        }
+        Ok(match (failed.first(), failed.last()) {
+            (Some((a, _)), Some((b, s)))
+                if b.as_second() - a.as_second() >= SOURCE_FAILURE_SPREAD_SECS =>
+            {
+                Some(format!("HTTP {s} in {} attempts since {a}", failed.len()))
+            },
+            _ => None,
+        })
+    }
+
+    /// Recorded absences whose key starts with `prefix`, newest per key:
+    /// (rest of the key, reason, HTTP status).
+    pub fn absences_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, (String, Option<u64>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, line FROM records WHERE type = 'observation.absent' AND substr(key, 1, ?2) = ?1
+             ORDER BY observed_at, id",
+        )?;
+        let mut out = std::collections::BTreeMap::new();
+        let len = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
+        for r in stmt.query_map(params![prefix, len], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (key, line) = r?;
+            let d: serde_json::Value =
+                serde_json::from_str(Envelope::from_line(&line)?.data.get())?;
+            out.insert(
+                key[prefix.len()..].to_owned(),
+                (
+                    d["reason"].as_str().unwrap_or("").to_owned(),
+                    d["http_status"].as_u64(),
+                ),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Your messages that Discord's DM-wide search returned but that the
+    /// archive does not hold and has not recorded as gone: (channel, message).
+    /// The search is independent of paging, so this cross-checks both.
+    pub fn search_hits_not_captured(&self) -> Result<Vec<(Snowflake, Snowflake)>> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT line FROM records WHERE type = 'discord.response'
+             AND key LIKE 'discord:response:/users/@me/messages/search/tabs%'",
+        )?;
+        let mut have = self
+            .conn
+            .prepare("SELECT EXISTS (SELECT 1 FROM messages WHERE id = ?1)")?;
+        for l in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let v: serde_json::Value = serde_json::from_str(Envelope::from_line(&l?)?.data.get())?;
+            for hit in v["tabs"]["messages"]["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let group = match hit.as_array() {
+                    Some(g) => g.as_slice(),
+                    None => std::slice::from_ref(hit),
+                };
+                for m in group {
+                    let id = |k: &str| m[k].as_str().and_then(|s| s.parse::<u64>().ok());
+                    let (Some(c), Some(m)) = (id("channel_id"), id("id")) else {
+                        continue;
+                    };
+                    let known: bool = have.query_row([sid(m)], |r| r.get(0))?;
+                    if !known && self.absence(&format!("discord:message:{c}:{m}"))?.is_none() {
+                        out.insert((Snowflake(c), Snowflake(m)));
+                    }
+                }
+            }
+        }
+        Ok(out.into_iter().collect())
     }
 
     /// Media of DM / group-DM messages that was never downloaded:

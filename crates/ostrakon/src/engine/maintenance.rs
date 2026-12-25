@@ -119,38 +119,160 @@ pub fn pack(ws: &Workspace, out: &Path, rep: &dyn Reporter) -> anyhow::Result<u6
     Ok(n)
 }
 
-/// Read channel ids from an extracted Discord data package
-/// (`messages/index.json`) and fetch any channel not yet known (e.g. closed
-/// DMs). Messages from the package itself are not imported: the live API is
-/// the source of truth.
+/// What `import-package` did.
+#[derive(Debug, Default)]
+pub struct PackageReport {
+    /// DMs and group DMs listed in the package.
+    pub conversations: u64,
+    /// Server channels and threads in the package (out of scope, not requested).
+    pub server_channels: u64,
+    /// Conversations that were unknown and are now captured.
+    pub discovered: u64,
+    /// Conversations Discord no longer lets you read (recorded): (channel, HTTP status).
+    pub refused: Vec<(Snowflake, u16)>,
+    /// Lookups that failed for another reason; run again to retry them.
+    pub failed: u64,
+}
+
+/// `observation.absent` reason for a data-package conversation that Discord
+/// no longer lets the account read (e.g. a group DM it left).
+pub const PACKAGE_REFUSED: &str = "listed in the data package, but Discord refused it";
+
+/// The channels of an extracted data package: `(id, type)`, from every
+/// `c<id>/channel.json` and from `index.json`. `type` is Discord's name
+/// (`DM`, `GROUP_DM`, `GUILD_TEXT`, ...), `None` if the package has none.
+/// Discord has named the directory both `messages` and `Messages`.
+pub fn package_channels(
+    dir: &Path,
+) -> anyhow::Result<std::collections::BTreeMap<Snowflake, Option<String>>> {
+    let messages = package_dir(dir, "messages")?;
+    let mut out = std::collections::BTreeMap::new();
+    let index = messages.join("index.json");
+    let text =
+        std::fs::read_to_string(&index).map_err(|e| anyhow::anyhow!("{}: {e}", index.display()))?;
+    let map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", index.display()))?;
+    for k in map.keys() {
+        let id = k
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{}: bad channel id {k:?}", index.display()))?;
+        out.insert(id, None);
+    }
+    for e in std::fs::read_dir(&messages)? {
+        let p = e?.path().join("channel.json");
+        if !p.is_file() {
+            continue;
+        }
+        #[derive(serde::Deserialize)]
+        struct Chan {
+            id: Snowflake,
+            #[serde(default, rename = "type")]
+            kind: Option<serde_json::Value>,
+        }
+        let c: Chan = serde_json::from_str(&std::fs::read_to_string(&p)?)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+        let kind = c.kind.map(|k| match k {
+            // Older packages carry the type number.
+            serde_json::Value::Number(n) if n.as_u64() == Some(1) => "DM".to_owned(),
+            serde_json::Value::Number(n) if n.as_u64() == Some(3) => "GROUP_DM".to_owned(),
+            serde_json::Value::String(s) => s,
+            n => format!("GUILD_{n}"),
+        });
+        out.insert(c.id, kind);
+    }
+    Ok(out)
+}
+
+/// A top-level directory of a data package, by case-insensitive name.
+pub fn package_dir(dir: &Path, name: &str) -> anyhow::Result<std::path::PathBuf> {
+    for e in std::fs::read_dir(dir).map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))? {
+        let e = e?;
+        if e.file_name().to_string_lossy().eq_ignore_ascii_case(name) && e.path().is_dir() {
+            return Ok(e.path());
+        }
+    }
+    anyhow::bail!(
+        "{}: no {name:?} directory; give the directory the package was extracted to",
+        dir.display()
+    )
+}
+
+/// True unless the package says the channel belongs to a server.
+pub fn package_kind_in_scope(kind: Option<&str>) -> bool {
+    kind.is_none_or(|k| !(k.starts_with("GUILD_") || k.ends_with("_THREAD")))
+}
+
+/// Fetch every DM and group DM of an extracted Discord data package that is
+/// not known yet (closed DMs, group DMs you left). A conversation Discord
+/// refuses is recorded, never just logged. Server channels are not
+/// requested. Messages from the package itself are not imported: the live
+/// API is the source of truth. Resumable.
 pub fn import_package(
     ws: &Workspace,
     client: &Client,
     dir: &Path,
     rep: &dyn Reporter,
-) -> anyhow::Result<u64> {
-    let idx_path = dir.join("messages").join("index.json");
-    let text = std::fs::read_to_string(&idx_path)
-        .map_err(|e| anyhow::anyhow!("{}: {e}", idx_path.display()))?;
-    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text)?;
+) -> anyhow::Result<PackageReport> {
+    let mut out = PackageReport::default();
+    let mut ids = Vec::new();
+    for (id, kind) in package_channels(dir)? {
+        if package_kind_in_scope(kind.as_deref()) {
+            ids.push(id);
+        } else {
+            out.server_channels += 1;
+        }
+    }
+    out.conversations = ids.len() as u64;
     let cap = super::capturer(ws, client, ws.repo.blobs())?;
     let mut sink = ws.sink()?;
-    let mut n = 0;
-    let ids: Vec<Snowflake> = map.keys().filter_map(|k| k.parse().ok()).collect();
+    let names: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    let mut job = super::job::Job::open(
+        ws,
+        "import-package",
+        &serde_json::json!({"channels": names}),
+        rep,
+    )?;
+    let route = "/channels/{channel_id}";
     let total = ids.len() as u64;
-    for (i, id) in ids.into_iter().enumerate() {
-        if ws.index.channel_view(id)?.is_some() {
+    for (i, id) in ids.iter().enumerate() {
+        if job.is_done(&format!("c:{id}")) || ws.index.channel_view(*id)?.is_some() {
             continue;
         }
-        match cap.channel(id, &mut sink) {
-            Ok(_) => n += 1,
-            Err(e) if !e.is_fatal() => rep.log(format!("channel {id}: {e}")),
+        match cap.channel(*id, &mut sink) {
+            Ok(_) => out.discovered += 1,
+            Err(ostrakon_discord::capture::CaptureError::Client(e))
+                if matches!(e.status(), Some(400 | 403 | 404)) =>
+            {
+                rep.log(format!("channel {id}: {e}"));
+                cap.emit_absent(
+                    format!("discord:channel:{id}"),
+                    route,
+                    PACKAGE_REFUSED,
+                    &e,
+                    &mut sink,
+                )?;
+                out.refused.push((*id, e.status().unwrap_or(0)));
+            },
+            Err(e) if !e.is_fatal() => {
+                rep.log(format!("channel {id}: {e}"));
+                out.failed += 1;
+                continue;
+            },
             Err(e) => return Err(e.into()),
         }
         sink.checkpoint()?;
-        rep.progress("package channels", i as u64 + 1, Some(total));
+        job.mark([format!("c:{id}")])?;
+        rep.progress("package conversations", i as u64 + 1, Some(total));
     }
-    ws.index
-        .set_meta("package_imported_at", &jiff::Timestamp::now().to_string())?;
-    Ok(n)
+    if out.failed == 0 {
+        ws.index
+            .set_meta("package_imported_at", &jiff::Timestamp::now().to_string())?;
+        job.finish()?;
+    } else {
+        rep.log(format!(
+            "{} lookups failed; run again to retry only those",
+            out.failed
+        ));
+    }
+    Ok(out)
 }

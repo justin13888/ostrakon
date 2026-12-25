@@ -145,6 +145,9 @@ pub fn archive_invariant(ws: &Workspace, m: &MessageRow) -> anyhow::Result<Resul
     if let Some(p) = ws.index.reactor_gaps(m.channel_id, m.id)?.first() {
         return Ok(Err(format!("who reacted is not archived: {p}")));
     }
+    if let Some(p) = ws.index.poll_gaps(m.channel_id, m.id)?.first() {
+        return Ok(Err(format!("who voted is not archived: {p}")));
+    }
     Ok(Ok(()))
 }
 
@@ -176,6 +179,8 @@ pub fn plan(ws: &Workspace, ids: &[Snowflake], allow_moderation: bool) -> anyhow
             // Reactor lists are fetched by `fetch --refresh --reactions`,
             // not by the deletion cycle: block until they are archived.
             Verdict::Blocked(format!("who reacted is not archived: {p}"))
+        } else if let Some(p) = ws.index.poll_gaps(m.channel_id, m.id)?.first() {
+            Verdict::Blocked(format!("who voted is not archived: {p}"))
         } else {
             let d = deletability(me.0, m.author_id.0, m.kind, ckind, false);
             if d.allowed(allow_moderation) {

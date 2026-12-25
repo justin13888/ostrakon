@@ -48,6 +48,7 @@ pub fn validate(record_type: &str, json: &str) -> Option<Gap> {
         "discord.channel" => check::<strict::Channel>(record_type, json),
         "discord.message" => check::<strict::Message>(record_type, json),
         "discord.reaction_users" => check::<strict::ReactionUsers>(record_type, json),
+        "discord.poll_voters" => check::<strict::PollVoters>(record_type, json),
         _ => None,
     }
 }

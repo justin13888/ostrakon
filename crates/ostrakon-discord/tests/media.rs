@@ -36,3 +36,36 @@ fn forwarded_message_media_is_referenced() -> R {
     assert!(has(BlobRole::Sticker, "/stickers/30."));
     Ok(())
 }
+
+/// Everything a message shows that Discord hosts: icons in embeds, media in
+/// components, and custom emoji written in the text (also when forwarded).
+#[test]
+fn icons_components_and_text_emoji_are_referenced() -> R {
+    let ext = |n: &str| format!("https://images-ext-1.discordapp.net/external/{n}");
+    let m: MessageView = serde_json::from_value(json!({
+        "id": "10", "channel_id": "1", "type": 0,
+        "content": "hi <:wave:101> <a:dance:102> <@5> <:bad name:103> <:x:> <:wave:101> a < b",
+        "author": {"id": "5", "username": "me", "avatar": null},
+        "embeds": [{"author": {"name": "a", "icon_url": "https://example.com/a.png", "proxy_icon_url": ext("author.png")},
+                    "footer": {"text": "f", "icon_url": "https://example.com/not-hosted.png"}},
+                   {"footer": {"text": "f", "proxy_icon_url": ext("footer.png")}}],
+        "components": [{"type": 12, "items": [{"media": {"url": "https://example.com/g.png", "proxy_url": ext("gallery.png")}}]},
+                       {"type": 1, "components": [{"type": 2, "emoji": {"id": "104", "name": "btn", "animated": false}}]}],
+        "message_snapshots": [{"message": {"content": "fwd <:fwd:105>"}}]
+    }))?;
+    let mut urls: Vec<String> = media_refs(&m).into_iter().map(|r| r.url).collect();
+    urls.sort();
+    let emoji = |n: &str| format!("https://cdn.discordapp.com/emojis/{n}");
+    let mut want = vec![
+        emoji("101.png"),
+        emoji("102.gif"),
+        emoji("104.png"),
+        emoji("105.png"),
+        ext("author.png"),
+        ext("footer.png"),
+        ext("gallery.png"),
+    ];
+    want.sort();
+    assert_eq!(urls, want);
+    Ok(())
+}

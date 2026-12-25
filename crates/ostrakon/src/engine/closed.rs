@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use ostrakon_discord::Snowflake;
+use ostrakon_discord::capture::dm_lookup_key;
 use ostrakon_discord::client::Client;
 
 use super::Reporter;
@@ -138,11 +139,17 @@ pub fn find_closed_dms(
     let mut lookups_finished = st["lookups_finished"].as_bool().unwrap_or(false);
     if opts.lookup && !lookups_finished {
         let partners = ws.index.dm_partners()?;
+        let asked = ws
+            .index
+            .absences_with_prefix(dm_lookup_key(Some(me), Snowflake(0)).trim_end_matches('0'))?;
         let candidates: Vec<Snowflake> = ws
             .index
             .known_user_ids()?
             .into_iter()
             .filter(|u| *u != me && !partners.contains(u))
+            // Asked before, and there was none: a DM opened since then is
+            // in the DM list, so `discover` finds it.
+            .filter(|u| !asked.contains_key(&u.to_string()))
             .collect();
         let total = candidates.len() as u64;
         let mut failed = 0u64;
@@ -284,7 +291,13 @@ pub fn find_closed_dms(
                 .join(", ")
         ));
     }
-    if lookups_finished && out.search_finished && unreadable.is_empty() {
+    // A search skipped on purpose still counts if an earlier run finished it
+    // (e.g. looking up only the people found since).
+    let searched = out.search_finished
+        || (!opts.search
+            && st["pages"].is_null()
+            && ws.index.meta("closed_dms_searched_at")?.is_some());
+    if lookups_finished && searched && unreadable.is_empty() {
         ws.index.set_meta(
             "closed_dms_searched_at",
             &jiff::Timestamp::now().to_string(),

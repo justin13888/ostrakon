@@ -40,6 +40,11 @@ impl BlobStore {
         Ok(Self { root })
     }
 
+    /// The store at `root` as it is, creating nothing (read-only use).
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
     /// Path where blob `sha256` lives (whether or not it exists).
     pub fn path(&self, sha256: &str) -> PathBuf {
         let (a, b) = (

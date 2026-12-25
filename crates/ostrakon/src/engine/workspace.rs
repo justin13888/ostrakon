@@ -51,6 +51,17 @@ impl Workspace {
         } else {
             ws.ingest_unknown_bundles()?;
         }
+        // An archive restored without its index: the bundles name the account.
+        if ws.me()?.is_none()
+            && let Some(id) = ws
+                .repo
+                .bundles()?
+                .into_iter()
+                .rev()
+                .find_map(|b| b.manifest.account_id)
+        {
+            ws.index.set_meta("account_id", &id)?;
+        }
         Ok(ws)
     }
 
@@ -89,8 +100,16 @@ impl Workspace {
         }
         self.index.tx(|ix| {
             for b in &new {
-                for env in b.records().flatten() {
-                    ix.ingest(&env, true, Some(&b.manifest.bundle_id))?;
+                for env in b.records() {
+                    match env {
+                        Ok(env) => {
+                            ix.ingest(&env, true, Some(&b.manifest.bundle_id))?;
+                        },
+                        Err(e) => tracing::warn!(
+                            bundle = %b.manifest.bundle_id, error = %e,
+                            "record not indexed; run `verify`"
+                        ),
+                    }
                 }
             }
             Ok(())

@@ -79,7 +79,7 @@ impl Repo {
     pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         let descriptor = Self::read_descriptor(&root)?;
-        let blobs = BlobStore::open(root.join("blobs"))?;
+        let blobs = BlobStore::at(root.join("blobs"));
         Ok(Self {
             root,
             descriptor,

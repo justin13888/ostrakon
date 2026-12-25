@@ -736,7 +736,8 @@ impl<'a> Capturer<'a> {
         Ok(out)
     }
 
-    /// One page (≤100) of messages, emitted as records. Media is not fetched here.
+    /// One page (≤100) of messages, emitted as records. Media is not fetched
+    /// here. An empty page is recorded too, as a `discord.response`.
     pub fn message_page(
         &self,
         channel: Snowflake,
@@ -752,12 +753,22 @@ impl<'a> Capturer<'a> {
         let mut messages = Vec::new();
         let mut reaction_emoji = Vec::new();
         let (list, req) = self.get_list(&path, route, Class::Read)?;
-        for raw in list {
+        if list.is_empty() {
+            // The end of the list, in Discord's own words: the only proof in
+            // the archive that nothing lies beyond the cursor.
+            self.emit_response(&req, raw_of(b"[]".to_vec(), route)?, sink)?;
+        }
+        let count = list.len();
+        for (index, raw) in list.into_iter().enumerate() {
             let m: MessageView = view(&raw, route)?;
             let thread = embedded_thread(&raw, route)?;
             let emojis = reaction_emojis(&raw, route)?;
             let key = format!("discord:message:{}:{}", m.channel_id, m.id);
-            sink.emit(self.envelope("discord.message", key.clone(), &req, raw)?)?;
+            let mut env = self.envelope("discord.message", key.clone(), &req, raw)?;
+            // Where in the response it was: if a message were ever dropped
+            // between Discord and the archive, its place would be missing.
+            env.source["item"] = json!({"index": index, "count": count});
+            sink.emit(env)?;
             if let Some(t) = thread {
                 // A thread started from this message: Discord embeds the
                 // thread channel object; record those bytes as a channel.
@@ -815,7 +826,9 @@ impl<'a> Capturer<'a> {
 
     /// `GET /users/@me/dms/{user_id}`: the DM channel with `user` if one
     /// exists, open or closed. Read-only (unlike `POST /users/@me/channels`,
-    /// which reopens or creates a DM). `Ok(None)` if there is none.
+    /// which reopens or creates a DM). `Ok(None)` if there is none, or if
+    /// Discord refuses to say; both are recorded (`observation.absent` under
+    /// [`dm_lookup_key`]), so an audit can tell who was looked up.
     pub fn dm_with(&self, user: Snowflake, sink: &mut dyn Sink) -> Result<Option<ChannelView>> {
         let route = "/users/@me/dms/{user_id}";
         match self.get_raw(&format!("/users/@me/dms/{user}"), route, Class::Read) {
@@ -829,9 +842,38 @@ impl<'a> Capturer<'a> {
                 )?)?;
                 Ok(Some(c))
             },
-            Err(CaptureError::Client(e)) if matches!(e.status(), Some(400 | 403 | 404)) => Ok(None),
+            Err(CaptureError::Client(e)) if matches!(e.status(), Some(400 | 403 | 404)) => {
+                let reason = if e.status() == Some(404) {
+                    "no DM channel"
+                } else {
+                    "DM lookup refused"
+                };
+                self.emit_absent(dm_lookup_key(self.account(), user), route, reason, &e, sink)?;
+                Ok(None)
+            },
             Err(e) => Err(e),
         }
+    }
+
+    /// Record that `key` was looked for and not obtained, with the HTTP
+    /// status and Discord error code of the refusal.
+    pub fn emit_absent(
+        &self,
+        key: String,
+        route: &str,
+        reason: &str,
+        error: &ClientError,
+        sink: &mut dyn Sink,
+    ) -> Result<()> {
+        let mut data = json!({
+            "event_id": ulid::Ulid::generate().to_string(),
+            "reason": reason,
+            "http_status": error.status(),
+        });
+        if let Some(c) = error.code() {
+            data["code"] = json!(c);
+        }
+        sink.emit(self.authored("observation.absent", key, route, &data)?)
     }
 
     /// One page of the DM-wide search (`POST /users/@me/messages/search/tabs`,
@@ -871,8 +913,16 @@ impl<'a> Capturer<'a> {
             Some(c) => format!("discord:response:{route}?author_id={author}&cursor={c}"),
             None => format!("discord:response:{route}?author_id={author}"),
         };
-        sink.emit(self.envelope("discord.response", page_key, &req, raw)?)?;
         let t = &v["tabs"]["messages"];
+        // A response without a result list, or from an index Discord is still
+        // building, must never pass for "no more results".
+        if !t["messages"].is_array() || v["doing_deep_historical_index"].as_bool() == Some(true) {
+            return Err(CaptureError::Client(ClientError::Decode {
+                route: route.into(),
+                message: "search results are not complete yet; run the command again later".into(),
+            }));
+        }
+        sink.emit(self.envelope("discord.response", page_key, &req, raw)?)?;
         let mut channels = Vec::new();
         let mut push = |id: Option<&str>| {
             if let Some(id) = id.and_then(|s| s.parse::<u64>().ok()).map(Snowflake)
@@ -1074,6 +1124,64 @@ impl<'a> Capturer<'a> {
         Ok(())
     }
 
+    /// Everyone who voted for one poll answer, as one `discord.poll_voters`
+    /// record. A failure on a later page is recorded as `complete: false`.
+    pub fn poll_voters(
+        &self,
+        channel: Snowflake,
+        message: Snowflake,
+        answer: u32,
+        sink: &mut dyn Sink,
+    ) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Voters {
+            users: Vec<Box<RawValue>>,
+        }
+        let route = "/channels/{channel_id}/polls/{message_id}/answers/{answer_id}";
+        let mut users: Vec<Box<RawValue>> = Vec::new();
+        let mut pages: Vec<ReqCtx> = Vec::new();
+        let mut after: Option<Snowflake> = None;
+        let mut complete = true;
+        loop {
+            let mut path =
+                format!("/channels/{channel}/polls/{message}/answers/{answer}?limit=100");
+            if let Some(a) = after {
+                path.push_str(&format!("&after={a}"));
+            }
+            let page: Voters = match self.get_json(&path, route, Class::Read) {
+                Ok((p, _, req)) => {
+                    pages.push(req);
+                    p
+                },
+                Err(e) if matches!(e.status(), Some(400 | 403 | 404)) && !users.is_empty() => {
+                    complete = false;
+                    break;
+                },
+                Err(e) => return Err(e.into()),
+            };
+            let n = page.users.len();
+            for raw in page.users {
+                let u: UserView = view(&raw, route)?;
+                after = Some(after.map_or(u.id, |a| a.max(u.id)));
+                users.push(raw);
+            }
+            if n < 100 {
+                break;
+            }
+        }
+        let Some(req) = ReqCtx::merged(&pages) else {
+            return Ok(());
+        };
+        let list: Vec<&str> = users.iter().map(|u| u.get()).collect();
+        let data = format!(
+            r#"{{"answer_id":{answer},"complete":{complete},"users":[{}]}}"#,
+            list.join(",")
+        );
+        let raw = RawValue::from_string(data).map_err(|e| CaptureError::Sink(e.to_string()))?;
+        let key = format!("discord:poll_voters:{channel}:{message}:{answer}");
+        sink.emit(self.envelope("discord.poll_voters", key, &req, raw)?)
+    }
+
     /// `GET /users/{id}/profile`. Returns `Ok(None)` when captured, or the
     /// HTTP status when Discord refused it (400, 403, 404).
     pub fn user_profile(&self, user: Snowflake, sink: &mut dyn Sink) -> Result<Option<u16>> {
@@ -1185,19 +1293,20 @@ impl<'a> Capturer<'a> {
         if let Err(e) = &res
             && !e.is_fatal()
         {
-            // Refused by the server (gone, expired, forbidden): record it,
-            // so "unavailable at the source" is distinguishable from
-            // "never tried" or a transient failure.
+            // Record the server's answer, so "unavailable at the source" is
+            // distinguishable from "never tried". A server error is only a
+            // failed attempt: it may be temporary, so an audit needs several,
+            // spread out, before it believes the source is gone. Rate limits
+            // and timeouts say nothing about the file.
             if let CaptureError::Client(ce) = e
-                && let Some(status) = ce.status().filter(|s| (400..500).contains(s))
+                && let Some(reason) = match ce.status() {
+                    Some(408 | 425 | 429) => None,
+                    Some(400..=499) => Some(DOWNLOAD_REFUSED),
+                    Some(500..=599) => Some(DOWNLOAD_FAILED),
+                    _ => None,
+                }
             {
-                let env = self.authored(
-                    "observation.absent",
-                    format!("blob:{key}"),
-                    "cdn",
-                    &serde_json::json!({"event_id": ulid::Ulid::generate().to_string(), "reason": "download refused", "http_status": status}),
-                )?;
-                sink.emit(env)?;
+                self.emit_absent(format!("blob:{key}"), "cdn", reason, ce, sink)?;
             }
             self.failed.borrow_mut().insert(key);
         }
@@ -1221,7 +1330,17 @@ impl<'a> Capturer<'a> {
         let (stored, meta, fetched_url) = match attempt(url) {
             Ok((s, meta)) => (s, meta, url.to_owned()),
             Err(e) if matches!(e.status(), Some(403 | 404)) && role == BlobRole::Attachment => {
-                let refreshed = self.refresh_urls(&[url.to_owned()])?;
+                // A failure to re-sign the link is not the file being gone.
+                let refreshed = self.refresh_urls(&[url.to_owned()]).map_err(|e| {
+                    if e.is_fatal() {
+                        e
+                    } else {
+                        CaptureError::Client(ClientError::Transport {
+                            route: "/attachments/refresh-urls".into(),
+                            message: e.to_string(),
+                        })
+                    }
+                })?;
                 let Some((_, fresh)) = refreshed.into_iter().next() else {
                     return Err(e.into());
                 };
@@ -1299,6 +1418,19 @@ impl<'a> Capturer<'a> {
         Ok(warnings)
     }
 
+    /// Fetch a group DM's icon, if it has one.
+    pub fn channel_icon(&self, c: &ChannelView, sink: &mut dyn Sink) -> Result<Vec<String>> {
+        let Some(hash) = &c.icon else {
+            return Ok(Vec::new());
+        };
+        let url = user_asset_url("channel-icons", c.id, hash);
+        match self.fetch_blob(&url, BlobRole::Icon, None, sink) {
+            Ok(_) => Ok(Vec::new()),
+            Err(e) if !e.is_fatal() => Ok(vec![format!("{url}: {e}")]),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Fetch a user's avatar and banner.
     pub fn user_assets(&self, u: &UserView, sink: &mut dyn Sink) -> Result<Vec<String>> {
         let mut warnings = Vec::new();
@@ -1307,14 +1439,7 @@ impl<'a> Capturer<'a> {
             want.push((a, BlobRole::Avatar));
         }
         if let Some(b) = &u.banner {
-            let ext = if b.starts_with("a_") { "gif" } else { "png" };
-            want.push((
-                format!(
-                    "https://cdn.discordapp.com/banners/{}/{b}.{ext}?size=4096",
-                    u.id
-                ),
-                BlobRole::Banner,
-            ));
+            want.push((user_asset_url("banners", u.id, b), BlobRole::Banner));
         }
         for (url, role) in want {
             match self.fetch_blob(&url, role, None, sink) {
@@ -1341,8 +1466,9 @@ pub struct MediaRef {
 }
 
 /// Every piece of media a message references, including inside forwarded
-/// messages: attachments, Discord-hosted embed media, stickers, custom
-/// reaction emoji and the author's avatar.
+/// messages: attachments, Discord-hosted embed and component media (with
+/// author and footer icons), stickers, custom emoji (in the text and as
+/// reactions) and the author's avatar.
 pub fn media_refs(m: &MessageView) -> Vec<MediaRef> {
     let mut out = Vec::new();
     let snapshots = m.message_snapshots.as_deref().unwrap_or_default();
@@ -1370,18 +1496,37 @@ pub fn media_refs(m: &MessageView) -> Vec<MediaRef> {
     for e in embeds {
         for media in [&e.image, &e.thumbnail, &e.video].into_iter().flatten() {
             let u = media.proxy_url.clone().unwrap_or_else(|| media.url.clone());
-            if url::Url::parse(&u)
-                .ok()
-                .and_then(|p| p.host_str().map(crate::profile::is_discord_cdn_host))
-                .unwrap_or(false)
+            push_hosted(u, &mut out);
+        }
+        for icon in [&e.author, &e.footer].into_iter().flatten() {
+            if let Some(u) = icon
+                .proxy_icon_url
+                .clone()
+                .or_else(|| icon.icon_url.clone())
             {
-                out.push(MediaRef {
-                    url: u,
-                    role: BlobRole::EmbedMedia,
-                    filename: None,
-                    size: None,
-                });
+                push_hosted(u, &mut out);
             }
+        }
+    }
+    for c in m.components.iter().chain(
+        snapshots
+            .iter()
+            .filter_map(|s| s.message.components.as_ref()),
+    ) {
+        component_media(c, &mut out);
+    }
+    for text in std::iter::once(m.content.as_str()).chain(
+        snapshots
+            .iter()
+            .filter_map(|s| s.message.content.as_deref()),
+    ) {
+        for (id, name, animated) in content_emoji(text) {
+            out.push(MediaRef {
+                url: emoji_url(id, animated),
+                role: BlobRole::Emoji,
+                filename: Some(name),
+                size: None,
+            });
         }
     }
     for s in stickers {
@@ -1399,13 +1544,8 @@ pub fn media_refs(m: &MessageView) -> Vec<MediaRef> {
     }
     for r in &m.reactions {
         if let Some(id) = r.emoji.id {
-            let ext = if r.emoji.animated == Some(true) {
-                "gif"
-            } else {
-                "png"
-            };
             out.push(MediaRef {
-                url: format!("https://cdn.discordapp.com/emojis/{id}.{ext}"),
+                url: emoji_url(id, r.emoji.animated == Some(true)),
                 role: BlobRole::Emoji,
                 filename: r.emoji.name.clone(),
                 size: None,
@@ -1420,7 +1560,85 @@ pub fn media_refs(m: &MessageView) -> Vec<MediaRef> {
             size: None,
         });
     }
-    out.dedup_by(|a, b| a.url == b.url);
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|r| seen.insert(r.url.clone()));
+    out
+}
+
+/// Reference `u` as embed media if Discord hosts it.
+fn push_hosted(u: String, out: &mut Vec<MediaRef>) {
+    if url::Url::parse(&u)
+        .ok()
+        .and_then(|p| p.host_str().map(crate::profile::is_discord_cdn_host))
+        .unwrap_or(false)
+    {
+        out.push(MediaRef {
+            url: u,
+            role: BlobRole::EmbedMedia,
+            filename: None,
+            size: None,
+        });
+    }
+}
+
+/// Media inside message components: every unfurled media item (an object
+/// with a `proxy_url`), and custom emoji on buttons and select options.
+fn component_media(v: &Value, out: &mut Vec<MediaRef>) {
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| component_media(x, out)),
+        Value::Object(o) => {
+            if let Some(u) = o.get("proxy_url").and_then(Value::as_str) {
+                push_hosted(u.to_owned(), out);
+            }
+            if let Some(e) = o.get("emoji")
+                && let Ok(e) = serde_json::from_value::<EmojiView>(e.clone())
+                && let Some(id) = e.id
+            {
+                out.push(MediaRef {
+                    url: emoji_url(id, e.animated == Some(true)),
+                    role: BlobRole::Emoji,
+                    filename: e.name,
+                    size: None,
+                });
+            }
+            o.values().for_each(|x| component_media(x, out));
+        },
+        _ => {},
+    }
+}
+
+/// CDN URL of a custom emoji (FORMAT.md §7).
+fn emoji_url(id: Snowflake, animated: bool) -> String {
+    let ext = if animated { "gif" } else { "png" };
+    format!("https://cdn.discordapp.com/emojis/{id}.{ext}")
+}
+
+/// Custom emoji written in message text: `<:name:id>` or `<a:name:id>`.
+fn content_emoji(text: &str) -> Vec<(Snowflake, String, bool)> {
+    let mut out = Vec::new();
+    for (i, _) in text.match_indices('<') {
+        let rest = &text[i + 1..];
+        let (animated, rest) = match rest.strip_prefix("a:") {
+            Some(r) => (true, r),
+            None => match rest.strip_prefix(':') {
+                Some(r) => (false, r),
+                None => continue,
+            },
+        };
+        let Some((name, rest)) = rest.split_once(':') else {
+            continue;
+        };
+        let Some((id, _)) = rest.split_once('>') else {
+            continue;
+        };
+        if !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(id) = id.parse::<u64>()
+        {
+            out.push((Snowflake(id), name.to_owned(), animated));
+        }
+    }
     out
 }
 
@@ -1461,8 +1679,8 @@ pub fn avatar_url(u: &UserView) -> Option<String> {
     Some(user_asset_url("avatars", u.id, u.avatar.as_ref()?))
 }
 
-/// CDN URL of a user's avatar (`kind` = `avatars`) or banner (`banners`)
-/// from its hash (FORMAT.md §7).
+/// CDN URL of a user's avatar (`kind` = `avatars`), banner (`banners`) or a
+/// group DM's icon (`channel-icons`, with the channel's id) from its hash (FORMAT.md §7).
 pub fn user_asset_url(kind: &str, user: Snowflake, hash: &str) -> String {
     let ext = if hash.starts_with("a_") { "gif" } else { "png" };
     format!("https://cdn.discordapp.com/{kind}/{user}/{hash}.{ext}?size=4096")
@@ -1533,6 +1751,20 @@ fn reaction_emojis(raw: &RawValue, route: &str) -> Result<Vec<ReactionRef>> {
             burst: r.count_details.as_ref().and_then(|c| c.burst),
         })
         .collect())
+}
+
+/// `observation.absent` reason: the server answered that the file is not
+/// available (4xx).
+pub const DOWNLOAD_REFUSED: &str = "download refused";
+/// `observation.absent` reason: the server failed on every retry (5xx).
+pub const DOWNLOAD_FAILED: &str = "download failed";
+
+/// Key of the "is there a DM with this user" lookup (FORMAT.md §5.1).
+pub fn dm_lookup_key(account: Option<Snowflake>, user: Snowflake) -> String {
+    match account {
+        Some(a) => format!("discord:dm:{a}:{user}"),
+        None => format!("discord:dm:unknown:{user}"),
+    }
 }
 
 /// Key of a relationship record: relationships are relative to the account.

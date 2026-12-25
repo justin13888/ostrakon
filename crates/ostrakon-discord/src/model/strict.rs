@@ -1206,6 +1206,15 @@ pub struct WishlistSetting {
     pub updated_at: Iso8601,
 }
 
+/// Assembled poll voter list (ostrakon-authored wrapper; see FORMAT.md §5.1).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PollVoters {
+    pub answer_id: u32,
+    pub complete: bool,
+    pub users: Vec<User>,
+}
+
 /// Assembled reactor list (ostrakon-authored wrapper; see FORMAT.md §5.1).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

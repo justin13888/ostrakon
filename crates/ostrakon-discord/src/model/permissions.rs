@@ -101,6 +101,7 @@ mod tests {
 
     fn channel(ows: Vec<OverwriteView>) -> ChannelView {
         ChannelView {
+            icon: None,
             id: Snowflake(10),
             kind: 0,
             guild_id: Some(Snowflake(1)),

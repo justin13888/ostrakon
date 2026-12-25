@@ -80,6 +80,9 @@ pub struct ChannelView {
     /// Owner (group DMs, threads).
     #[serde(default)]
     pub owner_id: Option<Snowflake>,
+    /// Icon hash (group DMs).
+    #[serde(default)]
+    pub icon: Option<String>,
     /// Newest message id.
     #[serde(default)]
     pub last_message_id: Option<Snowflake>,
@@ -254,6 +257,77 @@ pub struct EmbedView {
     /// Video.
     #[serde(default)]
     pub video: Option<EmbedMediaView>,
+    /// Author line.
+    #[serde(default)]
+    pub author: Option<EmbedIconView>,
+    /// Footer line.
+    #[serde(default)]
+    pub footer: Option<EmbedIconView>,
+}
+
+/// The icon of an embed's author or footer.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct EmbedIconView {
+    /// Original URL.
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    /// Discord proxy URL.
+    #[serde(default)]
+    pub proxy_icon_url: Option<String>,
+}
+
+/// A poll: only what is needed to read who voted.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PollView {
+    /// Answers.
+    #[serde(default)]
+    pub answers: Vec<PollAnswerView>,
+    /// Counts, when Discord sent them.
+    #[serde(default)]
+    pub results: Option<PollResultsView>,
+}
+
+/// One poll answer.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PollAnswerView {
+    /// Answer id.
+    pub answer_id: u32,
+}
+
+/// Poll results.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PollResultsView {
+    /// Votes per answer.
+    #[serde(default)]
+    pub answer_counts: Vec<PollCountView>,
+}
+
+/// Votes for one answer.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PollCountView {
+    /// Answer id.
+    pub id: u32,
+    /// Votes.
+    pub count: u64,
+}
+
+impl PollView {
+    /// Each answer id with its vote count (`None` = Discord sent no results;
+    /// an answer missing from the results has no votes).
+    pub fn counts(&self) -> Vec<(u32, Option<u64>)> {
+        self.answers
+            .iter()
+            .map(|a| {
+                let n = self.results.as_ref().map(|r| {
+                    r.answer_counts
+                        .iter()
+                        .find(|c| c.id == a.answer_id)
+                        .map_or(0, |c| c.count)
+                });
+                (a.answer_id, n)
+            })
+            .collect()
+    }
 }
 
 /// A reaction emoji.
@@ -356,6 +430,12 @@ pub struct MessageView {
     /// Forwarded messages: Discord's copy of each, with its own media.
     #[serde(default)]
     pub message_snapshots: Option<Vec<SnapshotView>>,
+    /// Components (buttons, galleries, ...), untyped.
+    #[serde(default)]
+    pub components: Option<Value>,
+    /// Poll.
+    #[serde(default)]
+    pub poll: Option<PollView>,
 }
 
 /// A forwarded message's snapshot (`message_snapshots[]`).
@@ -368,6 +448,12 @@ pub struct SnapshotView {
 /// The parts of a forwarded message that reference media.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SnapshotMessageView {
+    /// Text.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Components.
+    #[serde(default)]
+    pub components: Option<Value>,
     /// Attachments.
     #[serde(default)]
     pub attachments: Vec<AttachmentView>,

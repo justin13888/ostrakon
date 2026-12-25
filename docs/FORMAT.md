@@ -1,6 +1,6 @@
 # The ostrakon archive format — version 1
 
-Status: **normative**. Revision: 2026-12-12.
+Status: **normative**. Revision: 2026-12-25 (additions only).
 
 This document is copied into every ostrakon repository (`FORMAT-v1.md`) and
 into every bundle (`FORMAT.md`), so an archive explains itself without this
@@ -143,7 +143,7 @@ without re-serialising.
 | `type` | record type (§5.1). Namespaced, `<namespace>.<name>`. |
 | `key` | stable identity of the observed *thing* (not the observation). |
 | `observed_at` | when the observation was made: exactly `YYYY-MM-DDTHH:MM:SS.ffffffZ` (UTC, six fractional digits), so the strings sort chronologically. Records written before 2026-12-12 may carry another RFC 3339 UTC precision (e.g. nine fractional digits); readers MUST accept those, compare them as instants rather than strings, and keep the text unchanged. |
-| `source` | provenance (object; readers ignore unknown members). All members describe **the one request whose response contains `data`**. `method`: HTTP method, or `-` for records the tool authored. `route`: the platform route template with ids replaced by `{name}`, or `cdn` for a media download. `api`: platform API version. `path`: the exact request path and query (for `cdn`: the `url_key`, §7). `body`: the JSON request body, for requests that send one (e.g. a `POST` search; absent before 2026-12-12). `pages`: for a record the tool assembled from several requests, every request's path in order (`path`/`http_status`/`date` then describe the first path and the last response). `http_status`, `date` (the server's `Date` header verbatim). `account`: id of the account that made the request. `tool`: the capturing build, `<name> <version>[+<git sha>[-dirty]]`. Records captured before 2026-12-12 may lack `tool`, `path`, `pages`, `http_status`, `date` and `account`. `representation` (default `full`): `full` = the object from its own endpoint or a full listing; `partial` = a reduced listing form; `embedded` = a sub-object copied byte-for-byte out of another record, named by `embedded_in` (key) and `pointer` (RFC 6901); `search_hit` = an element of a search result. |
+| `source` | provenance (object; readers ignore unknown members). All members describe **the one request whose response contains `data`**. `method`: HTTP method, or `-` for records the tool authored. `route`: the platform route template with ids replaced by `{name}`, or `cdn` for a media download. `api`: platform API version. `path`: the exact request path and query (for `cdn`: the `url_key`, §7). `body`: the JSON request body, for requests that send one (e.g. a `POST` search; absent before 2026-12-12). `pages`: for a record the tool assembled from several requests, every request's path in order (`path`/`http_status`/`date` then describe the first path and the last response). `http_status`, `date` (the server's `Date` header verbatim). `item` (message listings since 2026-12-25): `{"index": i, "count": n}`, the element's place in the response array of `path`, so a reader can prove that two messages were adjacent in Discord's own answer. `account`: id of the account that made the request. `tool`: the capturing build, `<name> <version>[+<git sha>[-dirty]]`. Records captured before 2026-12-12 may lack `tool`, `path`, `pages`, `http_status`, `date` and `account`. `representation` (default `full`): `full` = the object from its own endpoint or a full listing; `partial` = a reduced listing form; `embedded` = a sub-object copied byte-for-byte out of another record, named by `embedded_in` (key) and `pointer` (RFC 6901); `search_hit` = an element of a search result. |
 | `raw_sha256` | SHA-256 of the exact bytes of `data` as they appear in the line. |
 | `fingerprint` | SHA-256 of the canonical form of `data` (§5.2). |
 | `fp_alg` | name of the fingerprint algorithm; `raw-sha256` when `data` cannot be canonicalised (then `fingerprint` = `raw_sha256`). |
@@ -174,12 +174,13 @@ therefore always copies its bytes unchanged.
 | `discord.channel` | `discord:channel:<id>` | channel object (incl. DMs, group DMs, threads; a thread may be `embedded` from a message's `/thread`) |
 | `discord.message` | `discord:message:<channel>:<id>` | message object |
 | `discord.reaction_users` | `discord:reaction_users:<channel>:<message>:<custom emoji id, or the unicode emoji>[:burst]` | `{"emoji": <the message's reactions[].emoji object, verbatim>, "burst": bool, "complete": bool, "users": [<user>…]}` assembled by the tool from paginated responses (each user element verbatim). `complete: false` = a later page failed. |
-| `discord.response` | `discord:response:<path>` | a whole wrapper response body, verbatim (keeps totals, members and cursors around the extracted objects) |
+| `discord.poll_voters` | `discord:poll_voters:<channel>:<message>:<answer id>` | `{"answer_id": n, "complete": bool, "users": [<user>…]}`: who voted for one poll answer, assembled like `discord.reaction_users` (since 2026-12-25). |
+| `discord.response` | `discord:response:<path>` | a whole wrapper response body, verbatim (keeps totals, members and cursors around the extracted objects). Since 2026-12-25 also the empty page `[]` that ends a message listing: with `&before=<id>` it proves nothing older existed then, with `&after=<id>` nothing newer. |
 | `blob.fetched` | `blob:<url-key>` | `{"url": <url as fetched>, "url_key": <normalized>, "sha256", "size", "content_type", "filename", "role", "http"}`; `role` ∈ `attachment`, `embed_media`, `sticker`, `emoji`, `avatar`, `banner`, `icon`. `http` (absent before 2026-12-12): the CDN response's `status`, and `content_type`, `date`, `content_length`, `content_disposition`, `last_modified`, `etag` (header values verbatim, `null` if not sent). |
-| `observation.absent` | key of the absent thing | `{"event_id": <ULID>, "reason": "...", "http_status": n, "code": n}` — the thing was looked for and not found. Since 2026-12-12 also written for a media download the server refused (key `blob:<url-key>`, reason `download refused`) and for a profile Discord refused (the `discord.user_profile` key, reason `profile unavailable`). |
+| `observation.absent` | key of the absent thing | `{"event_id": <ULID>, "reason": "...", "http_status": n, "code": n}` — the thing was looked for and not found. Since 2026-12-12 also written for a media download the server refused (key `blob:<url-key>`, reason `download refused`) and for a profile Discord refused (the `discord.user_profile` key, reason `profile unavailable`). Since 2026-12-25 also for: a media download the server failed to deliver (5xx on every retry; same key, reason `download failed`; one such record is a failed attempt, not proof that the file is gone); the lookup of a DM with a user (key `discord:dm:<account>:<user>`, reason `no DM channel` or `DM lookup refused`); and a conversation that a data package lists but Discord refuses (the `discord.channel` key). |
 | `action.delete` | key of the target | `{"event_id": <ULID>, "phase": "intent"\|"result", "ok": bool}`, and on results `intent_id` (the intent's `event_id`) plus, when known, `http_status`, `code`, `already_gone: true` (404 / code 10008) and `detail`. An `intent` is written (and made durable) before the request; a `result` after. An intent with no result means the outcome is unknown (crash mid-request). |
 | `note.erratum` | `erratum:<bundle id>:<slug>` | `{"event_id": <ULID>, "bundle_id", "record_type", "representation", "fields": [<envelope paths>], "description", "fixed_in": <tool build>}` — a known defect in records already sealed in `bundle_id` (sealed bundles are never edited; corrections are new records). |
-| `selection.archive` | key of a committed record | `{"selection": "<free text>"}` — why it was archived (reserved; not written by 0.1) |
+| `selection.archive` | key of a committed record | `{"selection": "<free text>"}` — why it was archived (reserved; not written by ostrakon) |
 
 New types MAY be added in later minor releases; readers MUST skip unknown
 types rather than fail.
@@ -251,9 +252,12 @@ its `url_key`, and look up the `blob.fetched` record with that key.
   * banner: `https://cdn.discordapp.com/banners/<user>/<hash>.<same rule>?size=4096`
   * sticker: `https://media.discordapp.net/stickers/<id>.<json for format 3, gif for 4, else png>`
   * custom emoji: `https://cdn.discordapp.com/emojis/<id>.<gif if animated, else png>`
-  * embed media: the embed's `proxy_url` (else `url`) when it is a Discord CDN host.
+  * group DM icon: `https://cdn.discordapp.com/channel-icons/<channel>/<hash>.<same rule>?size=4096` (since 2026-12-25)
+  * embed media: the embed's `proxy_url` (else `url`) when it is a Discord CDN host. Since 2026-12-25 also the author's and footer's `proxy_icon_url` (else `icon_url`), and every `proxy_url` inside `components`, on the same condition.
+* Custom emoji are those of reactions and, since 2026-12-25, those written in
+  the text as `<:name:id>` (or `<a:name:id>`, animated) and on components.
 * A message's media includes that of every forwarded message in its
-  `message_snapshots[].message` (attachments, embeds, stickers).
+  `message_snapshots[].message` (attachments, embeds, stickers, components, emoji in the text).
 
 ## 8. Aggregation
 

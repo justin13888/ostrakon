@@ -184,7 +184,8 @@ fn full_archive_and_delete_cycle() -> R {
             let raw = zstd::decode_all(std::fs::File::open(b.dir.join(&s.path))?)?;
             for l in String::from_utf8(raw)?.lines() {
                 let v: Value = serde_json::from_str(l)?;
-                assert!(v["data"].is_object());
+                // The only bare array is the empty page that ends a message list.
+                assert!(v["data"].is_object() || v["data"] == json!([]));
                 lines += 1;
             }
         }

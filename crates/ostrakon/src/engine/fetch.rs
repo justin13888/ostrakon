@@ -85,6 +85,17 @@ fn after_page(
                     rep.log(format!("  reactions on {}: {e}", m.id));
                 }
             }
+            for (answer, votes) in m.poll.iter().flat_map(|p| p.counts()) {
+                if votes == Some(0) {
+                    continue;
+                }
+                if let Err(e) = cap.poll_voters(m.channel_id, m.id, answer, sink) {
+                    if e.is_fatal() {
+                        return Err(e.into());
+                    }
+                    rep.log(format!("  poll voters on {}: {e}", m.id));
+                }
+            }
         }
     }
     sink.checkpoint()?;
@@ -133,7 +144,10 @@ fn refresh_channel(
         pages += 1;
         seen += page.messages.len() as u64;
         after_page(cap, &page, opts, &mut sink, rep)?;
-        let Some(o) = page.oldest() else { break };
+        // An empty page is the end of the history: anything still held below
+        // the cursor is gone too.
+        let end = page.messages.is_empty();
+        let o = page.oldest().unwrap_or(Snowflake(0));
         let hi = match cursor {
             Cursor::Before(b) => Some(b),
             _ => None,
@@ -155,6 +169,9 @@ fn refresh_channel(
             ostrakon_discord::capture::Sink::emit(&mut sink, env)?;
         }
         sink.checkpoint()?;
+        if end {
+            break;
+        }
         cursor = Cursor::Before(o);
         if let Some(j) = job.as_deref_mut() {
             let mut st = j.state()?;
@@ -162,16 +179,20 @@ fn refresh_channel(
             j.save(&st)?;
         }
         rep.progress("refresh", seen, None);
-        if page.messages.len() < 100
-            || opts.max_pages.is_some_and(|m| pages >= m)
-            || opts.since.is_some_and(|s| o < s)
-        {
+        if opts.max_pages.is_some_and(|m| pages >= m) || opts.since.is_some_and(|s| o < s) {
             break;
         }
     }
     Ok(seen)
 }
 
+/// Channel error while a fetch is under way. It stays if the fetch is
+/// interrupted, so an audit never takes a half-read conversation for a
+/// complete one (`backfill_done` alone says nothing about newer messages).
+const UNFINISHED: &str = "interrupted before reaching the newest message";
+
+/// Incremental fetch. A list ends at an empty page, not at a short one:
+/// Discord does not promise full pages.
 fn fetch_channel_in(
     ws: &Workspace,
     cap: &Capturer<'_>,
@@ -188,6 +209,9 @@ fn fetch_channel_in(
     let mut seen = 0u64;
     let mut pages = 0u32;
     let limit_hit = |pages: u32| opts.max_pages.is_some_and(|m| pages >= m);
+    ws.index
+        .set_channel_state(channel, newest, oldest, done, Some(UNFINISHED))?;
+    let mut caught_up = false;
 
     // 1. Initial page.
     if newest.is_none() {
@@ -197,9 +221,10 @@ fn fetch_channel_in(
         after_page(cap, &page, opts, &mut sink, rep)?;
         newest = page.newest();
         oldest = page.oldest();
-        done = page.messages.len() < 100;
+        done = page.messages.is_empty();
+        caught_up = done;
         ws.index
-            .set_channel_state(channel, newest, oldest, done, None)?;
+            .set_channel_state(channel, newest, oldest, done, Some(UNFINISHED))?;
     }
     // 2. Backfill older history.
     while !done && !limit_hit(pages) {
@@ -212,9 +237,9 @@ fn fetch_channel_in(
         seen += page.messages.len() as u64;
         after_page(cap, &page, opts, &mut sink, rep)?;
         oldest = page.oldest().map_or(oldest, |p| Some(p.min(o)));
-        done = page.messages.len() < 100;
+        done = page.messages.is_empty();
         ws.index
-            .set_channel_state(channel, newest, oldest, done, None)?;
+            .set_channel_state(channel, newest, oldest, done, Some(UNFINISHED))?;
         rep.progress("backfill", seen, None);
     }
     // 3. Catch up on newer messages.
@@ -228,10 +253,15 @@ fn fetch_channel_in(
         after_page(cap, &page, opts, &mut sink, rep)?;
         newest = page.newest().map_or(newest, |p| Some(p.max(n)));
         ws.index
-            .set_channel_state(channel, newest, oldest, done, None)?;
-        if page.messages.len() < 100 {
+            .set_channel_state(channel, newest, oldest, done, Some(UNFINISHED))?;
+        if page.messages.is_empty() {
+            caught_up = true;
             break;
         }
+    }
+    if caught_up {
+        ws.index
+            .set_channel_state(channel, newest, oldest, done, None)?;
     }
     Ok(seen)
 }
@@ -310,6 +340,15 @@ pub fn fetch_channels(
                 .is_none_or(|v| channel_type::has_messages(v.kind))
             {
                 n += fetch_channel_in(ws, &cap, id, opts, job.as_mut(), rep)?;
+                if opts.fetch_media
+                    && let Some(v) = &view
+                {
+                    let mut sink = ws.sink()?;
+                    for w in cap.channel_icon(v, &mut sink)? {
+                        rep.log(format!("  warning: {w}"));
+                    }
+                    sink.checkpoint()?;
+                }
             }
             if opts.threads
                 && view
