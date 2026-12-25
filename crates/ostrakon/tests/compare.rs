@@ -248,7 +248,8 @@ fn every_seeded_omission_is_found() -> R {
                 if t == "discord.reaction_users"
                     && let Some(u) = d["users"].as_array_mut()
                 {
-                    u.retain(|u| u["id"] != FRIEND.to_string());
+                    let friend = FRIEND.to_string();
+                    u.retain(|u| u["id"].as_str() != Some(friend.as_str()));
                 }
                 true
             }),
