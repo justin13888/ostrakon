@@ -18,6 +18,9 @@ not, and must be checkable against independent copies.
   conversations), so an audit can tell "none" from "never asked".
 * **The DM-wide search cross-checks paging**: a hit that paging did not
   capture is reported.
+* **`compare` explains only what the data proves.** It reads bundles, not the
+  index, and lists each difference on its own line. Anything else is
+  `UNEXPLAINED` and makes the command fail.
 
 Known limits: files on third-party sites that Discord does not proxy are not
 downloaded, and when a message was pinned is known only from the "pinned a

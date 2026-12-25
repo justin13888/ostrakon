@@ -67,11 +67,14 @@ ostrakon check-live
 ostrakon delete                               # dry-run plan
 ostrakon delete --execute                     # asks you to type the count
 ostrakon verify --rehash-blobs
+ostrakon audit                                # is everything captured and sealed?
+ostrakon compare --with ../other-archive      # every difference, offline
+ostrakon compare --package ./discord-package  # against Discord's own data export
 ostrakon export parquet messages.parquet      # derived, for analysis
 ostrakon pack archive.tar.zst                 # cold-storage copy of the archival parts
 ```
 
-Run `ostrakon --help` for everything, including `audit`, `find-closed-dms`,
+Run `ostrakon --help` for everything, including `find-closed-dms`,
 `gaps`, `stats`, `reindex`, `gc` and `import-package`.
 
 **Everything resumes.** Stop any command at any time (Ctrl-C, network loss,
@@ -84,9 +87,14 @@ no finished work. `ostrakon jobs` lists interrupted work; `ostrakon jobs
 | | |
 |---|---|
 | Messages | All revisions you have observed (edits become new revisions), with Discord's original JSON byte for byte. |
-| Media | Attachments, Discord-hosted embed images and video, stickers, custom reaction emoji, avatars and banners, stored by SHA-256. |
-| Context | Conversations, relationships, user profiles, and, with `--reactions`, who reacted with what. |
+| Media | Attachments, Discord-hosted embed images, video and icons, stickers, custom emoji, avatars, banners and group icons, stored by SHA-256. |
+| Context | Conversations, relationships, user profiles, and, with `--reactions`, who reacted with what and who voted in polls. |
 | Audit | Every deletion (intent and result) and every "no longer on Discord" observation. |
+
+`ostrakon audit` lists everything in scope that is missing, and what cannot be
+captured any more and why. `ostrakon compare` checks an archive against an
+independent copy. What counts as proof is in
+[ADR 0007](docs/decisions/0007-provable-completeness.md).
 
 ## Deletion safety
 

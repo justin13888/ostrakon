@@ -3,6 +3,7 @@
 pub mod audit;
 pub mod closed;
 pub mod commit;
+pub mod compare;
 pub mod delete;
 pub mod discover;
 pub mod errata;

@@ -225,6 +225,18 @@ pub enum Cmd {
         #[arg(long)]
         discard: bool,
     },
+    /// Compare this archive with another archive or with an extracted Discord
+    /// data package, and list every difference. Offline; changes nothing.
+    /// Fails if any difference is left unexplained.
+    #[command(group(clap::ArgGroup::new("reference").required(true).args(["with", "package"])))]
+    Compare {
+        /// The other archive's directory.
+        #[arg(long)]
+        with: Option<PathBuf>,
+        /// Extracted data package directory (contains `Messages/index.json`).
+        #[arg(long)]
+        package: Option<PathBuf>,
+    },
     /// Archive statistics.
     Stats,
     /// Export the current message view (derived, not archival).
@@ -364,6 +376,18 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     match cmd {
         Cmd::Login => return crate::token::login(),
         Cmd::Logout => return crate::token::logout(),
+        // Never opens the archive for writing (or creates one).
+        Cmd::Compare {
+            ref with,
+            ref package,
+        } => {
+            let r = match (with, package) {
+                (Some(other), _) => engine::compare::compare_archives(&cli.archive, other)?,
+                (None, Some(dir)) => engine::compare::compare_package(&cli.archive, dir)?,
+                (None, None) => anyhow::bail!("give --with or --package"),
+            };
+            return print_comparison(&r);
+        },
         _ => {},
     }
     let mut ws = match Workspace::open(&cli.archive) {
@@ -385,7 +409,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Err(e) => return Err(e),
     };
     match cmd {
-        Cmd::Login | Cmd::Logout => {},
+        Cmd::Login | Cmd::Logout | Cmd::Compare { .. } => {},
         Cmd::Probe => with_client(&ws, &net, |c| probe(c))?,
         Cmd::Erratum {
             bundle,
@@ -778,6 +802,36 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Cmd::Tui => crate::tui::run(ws, net)?,
+    }
+    Ok(())
+}
+
+/// Every difference on its own line (tab-separated: why, what, id, detail),
+/// then the totals.
+fn print_comparison(r: &engine::compare::Comparison) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut totals = std::collections::BTreeMap::new();
+    for d in &r.differences {
+        writeln!(out, "{d}")?;
+        *totals.entry((d.why, d.what)).or_insert(0u64) += 1;
+    }
+    writeln!(out)?;
+    for (what, here, there) in &r.compared {
+        writeln!(out, "compared {what}: {here} here, {there} there")?;
+    }
+    for ((why, what), n) in totals {
+        writeln!(out, "{n:>8}  {}  {}", why.as_str(), what.as_str())?;
+    }
+    writeln!(
+        out,
+        "{} differences, {} unexplained",
+        r.differences.len(),
+        r.unexplained()
+    )?;
+    out.flush()?;
+    if r.unexplained() > 0 {
+        anyhow::bail!("{} differences are unexplained", r.unexplained());
     }
     Ok(())
 }

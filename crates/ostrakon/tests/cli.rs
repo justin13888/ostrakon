@@ -108,3 +108,52 @@ fn cli_workflow() -> R {
     assert!(gc.contains("would remove 0"), "{gc}");
     Ok(())
 }
+
+/// `compare` needs no token, no network and no write access, creates
+/// nothing, and fails when something is unexplained.
+#[test]
+fn compare_is_offline_and_fails_on_unexplained() -> R {
+    let (_rt, server, _state) = start()?;
+    let dir = tempfile::tempdir()?;
+    let run = |archive: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ostrakon"))
+            .arg("--archive")
+            .arg(archive)
+            .args(args)
+            .env_remove("DISCORD_TOKEN")
+            .env("OSTRAKON_API_BASE", "http://127.0.0.1:1")
+            .output()
+    };
+    let full = Cli {
+        archive: dir.path().join("full"),
+        base: server.uri(),
+    };
+    full.run(&["discover"])?;
+    let less = Cli {
+        archive: dir.path().join("less"),
+        base: server.uri(),
+    };
+    less.run(&["discover"])?;
+    full.run(&["fetch", "--all-dms"])?;
+    let other = full.archive.to_str().ok_or("path")?;
+    let out = run(&less.archive, &["compare", "--with", other])?;
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stdout)?;
+    let missing = text
+        .lines()
+        .filter(|l| l.starts_with("UNEXPLAINED\tmessage\t"))
+        .count();
+    assert_eq!(missing, 5, "one line each:\n{text}");
+    let out = run(&full.archive, &["compare", "--with", other])?;
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)?.contains("0 differences, 0 unexplained"));
+    let nowhere = dir.path().join("nowhere");
+    assert!(
+        !run(&nowhere, &["compare", "--with", other])?
+            .status
+            .success()
+    );
+    assert!(!nowhere.exists(), "compare must not create an archive");
+    assert!(!run(&full.archive, &["compare"])?.status.success());
+    Ok(())
+}
