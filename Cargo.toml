@@ -4,7 +4,7 @@ members = ["crates/*"]
 default-members = ["crates/ostrakon"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.92"
 authors = ["Justin Chung"]
@@ -14,9 +14,9 @@ keywords = ["archive", "discord", "backup", "tui"]
 categories = ["command-line-utilities"]
 
 [workspace.dependencies]
-ostrakon-format = { path = "crates/ostrakon-format", version = "0.1.0" }
-ostrakon-discord = { path = "crates/ostrakon-discord", version = "0.1.0" }
-ostrakon-index = { path = "crates/ostrakon-index", version = "0.1.0" }
+ostrakon-format = { path = "crates/ostrakon-format", version = "1.0.0" }
+ostrakon-discord = { path = "crates/ostrakon-discord", version = "1.0.0" }
+ostrakon-index = { path = "crates/ostrakon-index", version = "1.0.0" }
 
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value", "arbitrary_precision"] }

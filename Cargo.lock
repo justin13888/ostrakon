@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "ostrakon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -2793,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "ostrakon-discord"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "jiff",
  "ostrakon-format",
@@ -2814,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "ostrakon-format"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hex",
  "jiff",
@@ -2831,7 +2831,7 @@ dependencies = [
 
 [[package]]
 name = "ostrakon-index"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "jiff",
  "ostrakon-discord",
