@@ -111,8 +111,9 @@ pub fn unarchived_replies(ws: &Workspace, m: &MessageRow) -> anyhow::Result<Vec<
 
 /// Check the archive-before-delete invariant for one message, immediately
 /// before deleting it: its latest captured revision is sealed, every
-/// message-scoped blob it references is sealed and re-hashes correctly, and
-/// every known reply to it is archived (ADR 0006).
+/// message-scoped blob it references is sealed and re-hashes correctly (or is
+/// proven gone at the source), and every known reply to it is archived
+/// (ADR 0006).
 pub fn archive_invariant(ws: &Workspace, m: &MessageRow) -> anyhow::Result<Result<(), String>> {
     if !m.sealed_any {
         return Ok(Err("not archived".into()));
@@ -125,6 +126,9 @@ pub fn archive_invariant(ws: &Workspace, m: &MessageRow) -> anyhow::Result<Resul
             continue;
         }
         match ws.index.blob_by_key(&b.url_key)? {
+            // Gone at the source, and the archive holds the proof: keeping the
+            // message on Discord would not bring the file back.
+            None if ws.index.blob_unavailable(&b.url_key)?.is_some() => {},
             None => {
                 return Ok(Err(format!(
                     "media not fetched: {}",
@@ -189,11 +193,13 @@ pub fn plan(ws: &Workspace, ids: &[Snowflake], allow_moderation: bool) -> anyhow
                 }
                 let mut media_pending = false;
                 for b in ws.index.message_blobs(m.id)? {
-                    if b.role != "avatar"
-                        && !matches!(ws.index.blob_by_key(&b.url_key)?, Some((_, true)))
-                    {
-                        media_pending = true;
+                    if b.role == "avatar" {
+                        continue;
                     }
+                    media_pending |= match ws.index.blob_by_key(&b.url_key)? {
+                        Some((_, sealed)) => !sealed,
+                        None => ws.index.blob_unavailable(&b.url_key)?.is_none(),
+                    };
                 }
                 if media_pending {
                     prepare.push(Prepare::Media);

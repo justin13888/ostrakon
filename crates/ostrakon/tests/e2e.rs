@@ -4,6 +4,7 @@
 
 use ostrakon::engine;
 use ostrakon::engine::Workspace;
+use ostrakon::engine::delete::Prepare;
 use ostrakon::engine::delete::Verdict;
 use ostrakon_discord::Snowflake;
 use ostrakon_discord::client::Client;
@@ -656,6 +657,66 @@ fn refused_downloads_are_recorded_as_unavailable() -> R {
     assert!(a.media_missing.is_empty(), "{:?}", a.media_missing);
     assert_eq!(a.media_unavailable.len(), 1);
     assert!(a.media_unavailable[0].1.contains("gone.png"));
+    Ok(())
+}
+
+/// Media proven gone at the source does not keep a message on Discord, but
+/// media never tried, or that failed only once (maybe an outage), does.
+#[test]
+fn only_proven_gone_media_stops_blocking_deletion() -> R {
+    let (_rt, server, state) = start()?;
+    {
+        let mut st = state.lock().map_err(|_| "lock")?;
+        let gone = format!("{}/files/gone.png", st.base);
+        let flaky = format!("{}/files/flaky.png", st.base);
+        st.messages
+            .insert(60, message(60, ME, "gone file", Some(&gone)));
+        st.messages
+            .insert(70, message(70, ME, "flaky file", Some(&flaky)));
+        st.canned
+            .insert("/files/flaky.png".into(), (502, json!({})));
+    }
+    let dir = tempfile::tempdir()?;
+    let mut ws = Workspace::open(&dir.path().join("archive"))?;
+    let mut cfg = ClientConfig::new(Token::new("test-token"));
+    cfg.api_base = server.uri();
+    cfg.pacing = Pacing::unpaced_for_tests();
+    cfg.max_retries = 0;
+    let client = Client::new(cfg)?;
+    let q = Quiet;
+    engine::discover::discover(&ws, &client, &Default::default(), &q)?;
+    let no_media = engine::fetch::FetchOptions {
+        fetch_media: false,
+        ..Default::default()
+    };
+    engine::fetch::fetch_channels(&ws, &client, &[Snowflake(DM)], &no_media, &q)?;
+    let ids = [Snowflake(60), Snowflake(70)];
+    ws.index.set_mark(&ids, Mark::Archive, true)?;
+    engine::commit::commit(&mut ws, "text only", &q)?;
+    let invariant = |ws: &Workspace, id: Snowflake| -> Result<_, Box<dyn std::error::Error>> {
+        let m = ws.index.message(id)?.ok_or("message")?;
+        Ok(engine::delete::archive_invariant(ws, &m)?)
+    };
+    for id in ids {
+        let r = invariant(&ws, id)?;
+        assert!(
+            matches!(&r, Err(e) if e.contains("media not fetched")),
+            "never tried: {r:?}"
+        );
+    }
+
+    engine::fetch::retry_media(&ws, &client, &[Snowflake(DM)], &q)?;
+    engine::commit::commit(&mut ws, "refusals", &q)?;
+    assert_eq!(invariant(&ws, ids[0])?, Ok(()));
+    assert!(invariant(&ws, ids[1])?.is_err(), "one outage is no proof");
+    let plan = engine::delete::plan(&ws, &ids, false)?;
+    assert!(plan.items[0].prepare.is_empty(), "nothing left to fetch");
+    assert_eq!(plan.items[1].prepare, vec![Prepare::Media]);
+
+    let d = engine::delete::execute(&ws, &client, &plan, &q)?;
+    assert_eq!((d.deleted, d.skipped), (1, 1));
+    let deleted = state.lock().map_err(|_| "lock")?.deletes.clone();
+    assert_eq!(deleted, vec![60], "message 70 stays on Discord");
     Ok(())
 }
 

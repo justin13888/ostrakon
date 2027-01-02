@@ -11,7 +11,12 @@ A message may be deleted only if **all** of these hold immediately before its
 
 1. Its latest captured revision is in a sealed bundle.
 2. Every message-scoped media item (attachments, Discord-hosted embed media,
-   stickers, custom emoji) is fetched, sealed, and re-hashes to its name.
+   stickers, custom emoji) is fetched, sealed, and re-hashes to its name. The
+   one exception is media the archive proves is gone at the source, by the same
+   evidence `audit` accepts (ADR 0007): a recorded refusal, or server errors at
+   least an hour apart. Keeping the message would not bring the file back.
+   Media that was never tried, or failed only once, still blocks. (Revised
+   2027-01-01.)
 3. Every known reply to it (any message whose `message_reference` points at
    it) that is still on Discord is archived. Discord embeds the replied-to
    message in each reply (`referenced_message`). Deleting the original
