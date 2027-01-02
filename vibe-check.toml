@@ -1,0 +1,25 @@
+# vibe-check configuration. Every key is documented by `vibe-check schema`.
+# Side-by-side trial: mirrors .github/workflows/ci.yml (fmt, clippy, cargo test)
+# and nothing more. Checks the existing CI does not run are switched off.
+version = 1
+
+[rust]
+fmt = true
+clippy = true
+test = "cargo"
+features = "all"
+docs = false
+deny = false
+advisories = false
+msrv = false
+semver = false
+powerset = false
+unused-deps = false
+
+[repo]
+commits = "none"
+actions = []
+shell = []
+toml = "none"
+typos = false
+deps = "none"
